@@ -1200,7 +1200,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
+#ifdef GGML_USE_HIP
+            // A quantized K/V cache with a sparse mask (e.g. Qwen4 QSA): the sparse tile kernel converts only the
+            // selected rows to f16, while the vec kernel reads the whole cache for every token.
+            static const bool qsparse_enabled = [] {
+                const char * env = getenv("GGML_CUDA_GCN_FA_QSPARSE");
+                return env == nullptr || atoi(env) != 0;
+            }();
+            const bool sparse_rows = qsparse_enabled && gqa_opt_applies && tile_kernel == BEST_FATTN_KERNEL_TILE &&
+                ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type) &&
+                ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, int(Q->ne[0]), int(V->ne[0]));
+#else
+            const bool sparse_rows = false;
+#endif // GGML_USE_HIP
+            if (Q->ne[1] <= 2 && !sparse_rows) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
