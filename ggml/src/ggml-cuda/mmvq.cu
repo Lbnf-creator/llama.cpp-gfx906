@@ -2011,3 +2011,142 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GCN row-lane MUL_MAT_ID for decode (see mmvq.cuh). One block of 256 threads computes 256/LPR rows of one slot's expert;
+// the LPR lanes of a row split its vec_dot calls (qi/vdr per quant block) and reduce with LPR-wide shuffles.
+// ---------------------------------------------------------------------------------------------------------------------
+
+template <ggml_type type, int LPR, int RPL>
+__launch_bounds__(256, 1)
+static __global__ void gcn_moe_rowlane_mmvq(
+        const void * __restrict__ vx, const block_q8_1 * __restrict__ vy, const int32_t * __restrict__ ids,
+        float * __restrict__ dst, const int nrows, const int blocks_per_row, const int s01, const int s02,
+        const int stride_col_y, const int stride_channel_y, const int ne11, const int n_used, const int ids_stride,
+        const int64_t s1_dst, const int64_t s2_dst) {
+    // RPL rows per lane group (rows g, g + 256/LPR, ...): more independent weight loads in flight per lane
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int calls_per_block = qi/vdr;
+    constexpr int groups = 256/LPR;
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int slot = blockIdx.y;
+    const int t    = slot / n_used;
+    const int k    = slot % n_used;
+    const int e    = ids[t*ids_stride + k];
+    if (e < 0) {
+        return; // skipped slot, the whole block: its dst row keeps the caller's zeros
+    }
+
+    const int row0 = blockIdx.x*(groups*RPL) + threadIdx.x / LPR;
+    const int sub  = threadIdx.x % LPR;
+    const block_q8_1 * y = vy + t*stride_col_y + (k % ne11)*stride_channel_y;
+    const int ncalls = blocks_per_row*calls_per_block;
+
+    float sum[RPL] = {0.0f};
+    for (int c = sub; c < ncalls; c += LPR) {
+        const int kbx = c / calls_per_block;
+        const int kqs = vdr*(c % calls_per_block);
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) {
+            const int row = row0 + r*groups;
+            if (row < nrows) {
+                sum[r] += vec_dot_q_cuda(vx, &y[kbx*(qk/QK8_1)], e*s02 + row*s01 + kbx, kqs);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) {
+        const float v = warp_reduce_sum<LPR>(sum[r]); // every lane takes part, also those past nrows
+        const int row = row0 + r*groups;
+        if (sub == 0 && row < nrows) {
+            dst[t*s2_dst + k*s1_dst + row] = v;
+        }
+    }
+}
+
+static int gcn_moe_rowlane_env(const char * name, int def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : def;
+}
+
+bool ggml_cuda_gcn_moe_rowlane_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+                                         const ggml_tensor * dst) {
+    static const int env     = gcn_moe_rowlane_env("GGML_CUDA_GCN_MOE_DOWN", 1);
+    static const int max_tok = gcn_moe_rowlane_env("GGML_CUDA_GCN_MOE_DOWN_MAX_TOKENS", 8);
+    // q6_K by default (the type MMVQ handles worst at K = 512); GGML_CUDA_GCN_MOE_DOWN_ALL=1 also q4_K / q5_K / q8_0 (A/B tests)
+    static const int all     = gcn_moe_rowlane_env("GGML_CUDA_GCN_MOE_DOWN_ALL", 0);
+    if (!env || !GGML_CUDA_CC_IS_GCN(cc)) {
+        return false;
+    }
+    const bool type_ok = src0->type == GGML_TYPE_Q6_K ||
+        (all && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0));
+    // short rows only: up to 4 q6_K blocks (K <= 1024), where MMVQ's wave per row idles
+    static const int max_k = gcn_moe_rowlane_env("GGML_CUDA_GCN_MOE_DOWN_MAX_K", 1024);
+    return type_ok && src0->ne[0] <= max_k && src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
+        src1->ne[2] <= max_tok && src0->ne[3] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        ids->nb[0] == sizeof(int32_t) && (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
+        dst->ne[1] == ids->ne[0] && dst->ne[2] == src1->ne[2] &&
+        (int64_t) src0->ne[2]*(src0->nb[2]/ggml_type_size(src0->type)) < INT32_MAX;
+}
+
+template <ggml_type type>
+static void gcn_moe_rowlane_launch(int lpr, int rpl, dim3 grid_rows_slots, int nrows, const void * vx, const block_q8_1 * vy,
+        const int32_t * ids, float * dst, int blocks_per_row, int s01, int s02, int stride_col_y, int stride_channel_y,
+        int ne11, int n_used, int ids_stride, int64_t s1, int64_t s2, cudaStream_t stream) {
+    auto go = [&](auto kern, int l, int r) {
+        const int rows_pb = (256/l)*r;
+        const dim3 grid((nrows + rows_pb - 1)/rows_pb, grid_rows_slots.y);
+        kern<<<grid, 256, 0, stream>>>(vx, vy, ids, dst, nrows, blocks_per_row, s01, s02, stride_col_y, stride_channel_y,
+            ne11, n_used, ids_stride, s1, s2);
+    };
+#define GMR_L(L) switch (rpl) { case 2: go(gcn_moe_rowlane_mmvq<type, L, 2>, L, 2); break; \
+        case 4: go(gcn_moe_rowlane_mmvq<type, L, 4>, L, 4); break; default: go(gcn_moe_rowlane_mmvq<type, L, 1>, L, 1); break; }
+    switch (lpr) {
+        case 4:  GMR_L(4);  break;
+        case 8:  GMR_L(8);  break;
+        case 16: GMR_L(16); break;
+        default: GMR_L(32); break;
+    }
+#undef GMR_L
+}
+
+void ggml_cuda_gcn_moe_rowlane(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                               const ggml_tensor * ids, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    cudaStream_t stream = ctx.stream();
+    const size_t ts_src0 = ggml_type_size(src0->type);
+    const size_t ts_src1 = ggml_type_size(src1->type);
+
+    // activations to q8_1, rows (i11, i12) as MMVQ lays them out
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne12*ne11*ne10_padded*sizeof(block_q8_1)/QK8_1);
+    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, nb11/ts_src1, nb12/ts_src1, nb13/ts_src1,
+        ne10_padded, ne11, ne12, 1, stream);
+
+    const int stride_channel_y = (int) (ne10_padded/QK8_1);
+    const int stride_col_y     = (int) (ne11*stride_channel_y);
+    const int n_used           = (int) ids->ne[0];
+    static const int lpr       = gcn_moe_rowlane_env("GGML_CUDA_GCN_MOE_DOWN_LPR", 32);
+    static const int rpl       = gcn_moe_rowlane_env("GGML_CUDA_GCN_MOE_DOWN_RPL", 1);
+    const dim3 grid(1, (unsigned) (ne12*n_used));
+    const int s01 = (int) (nb01/ts_src0), s02 = (int) (nb02/ts_src0);
+    const int bpr = (int) (ne00/ggml_blck_size(src0->type));
+    const int ids_stride = (int) (ids->nb[1]/sizeof(int32_t));
+    const int64_t s1 = nb1/sizeof(float), s2 = nb2/sizeof(float);
+    const block_q8_1 * vy = (const block_q8_1 *) src1_q8_1.get();
+#define GMR(T) gcn_moe_rowlane_launch<T>(lpr, rpl, grid, (int) ne01, src0->data, vy, (const int32_t *) ids->data, (float *) dst->data, \
+        bpr, s01, s02, stride_col_y, stride_channel_y, (int) ne11, n_used, ids_stride, s1, s2, stream)
+    switch (src0->type) {
+        case GGML_TYPE_Q4_K: GMR(GGML_TYPE_Q4_K); break;
+        case GGML_TYPE_Q5_K: GMR(GGML_TYPE_Q5_K); break;
+        case GGML_TYPE_Q8_0: GMR(GGML_TYPE_Q8_0); break;
+        default:             GMR(GGML_TYPE_Q6_K); break;
+    }
+#undef GMR
+    CUDA_CHECK(cudaGetLastError());
+}
