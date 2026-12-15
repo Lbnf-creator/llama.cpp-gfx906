@@ -7,6 +7,7 @@
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "gcn-q8-gemm.cuh"
+#include "moe-vec.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -650,6 +651,17 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+
+        // GCN decode (<= 8 tokens): Castagna's K-split row-lane MoE kernels for q4_K / q5_K experts beat MMVQ, whose
+        // lanes mostly idle on short expert rows (GGML_CUDA_MOE_ROWLANE=0 off). They predate the skipped slots (id -1):
+        // a skipped slot's block returns at once and its dst row keeps the zeros written here.
+        if (!scale_fold && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ggml_cuda_moe_vec_decode_supported(cc, src0, src1, ids, dst)) {
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+            ggml_cuda_moe_vec(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
         if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
