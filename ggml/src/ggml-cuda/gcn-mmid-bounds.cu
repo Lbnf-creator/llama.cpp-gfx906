@@ -60,7 +60,7 @@ static __global__ void mm_ids_helper(
             int iex_used = -1; // The index at which the expert is used, if any.
             for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
                 const int expert_used = ids[it*si1 + iex];
-                nex_prev += expert_used < expert;
+                nex_prev += expert_used >= 0 && expert_used < expert; // a skipped slot (id -1) takes no row
                 if (expert_used == expert) {
                     iex_used = iex;
                 }
@@ -85,7 +85,7 @@ static __global__ void mm_ids_helper(
             const int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
                 ids[it*si1 + iex] : INT_MAX;
             const int iex_used = expert_used == expert ? iex : -1;
-            nex_prev += expert_used < expert;
+            nex_prev += expert_used >= 0 && expert_used < expert; // a skipped slot (id -1) takes no row
 
             // Whether the threads at this token position have used the expert:
             const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
@@ -175,7 +175,10 @@ static __global__ void mm_ids_count(const int32_t * __restrict__ ids, int32_t * 
     for (int s = threadIdx.x; s < (it1 - it0)*n_expert_used; s += blockDim.x) {
         const int it  = it0 + s / n_expert_used;
         const int iex = s % n_expert_used;
-        atomicAdd(&cnt[ids[it*si1 + iex]], 1);
+        const int e   = ids[it*si1 + iex];
+        if (e >= 0) { // a skipped slot (id -1) takes no row
+            atomicAdd(&cnt[e], 1);
+        }
     }
     __syncthreads();
     for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -230,7 +233,11 @@ static __global__ void mm_ids_scatter(const int32_t * __restrict__ ids, const in
     const int it1 = min(it0 + MM_IDS_CHUNK, n_tokens);
     for (int it = it0; it < it1; ++it) {
         for (int iex = threadIdx.x; iex < n_expert_used; iex += blockDim.x) {
-            const int pos = off[ids[it*si1 + iex]]++;
+            const int e = ids[it*si1 + iex];
+            if (e < 0) { // a skipped slot (id -1) takes no row
+                continue;
+            }
+            const int pos = off[e]++;
             ids_dst[pos] = it*n_expert_used + iex;
             if (write_inverse) {
                 ids_src1[it*n_expert_used + iex] = pos;
