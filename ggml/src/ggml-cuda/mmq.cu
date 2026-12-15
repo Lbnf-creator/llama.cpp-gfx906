@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "gcn-q8-gemm.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -181,6 +182,18 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    // gfx906 (GCN) prefill GEMMs ported from Castagna Veloce (GGML_CUDA_GCN_GEMM / GGML_CUDA_GCN_KQ, default on).
+    // Only plain dense matmuls with an F32 result: fused gate/up/scale calls and BF16 outputs keep the upstream path,
+    // which the GCN kernels don't implement.
+    if (!ids && !fusion && dst->type == GGML_TYPE_F32) {
+        if (ggml_cuda_gcn_q8_gemm(ctx, src0, src1, dst)) {
+            return;
+        }
+        if (ggml_cuda_gcn_kq_gemm(ctx, src0, src1, dst)) {
+            return;
+        }
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
