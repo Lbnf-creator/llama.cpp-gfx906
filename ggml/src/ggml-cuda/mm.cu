@@ -6,6 +6,7 @@
 #include "fp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
+#include "gcn-q8-gemm.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -661,6 +662,16 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
+        }
+
+        // prefill on GCN: K-quant experts grouped by expert on Castagna's v4 GEMM tiles (GGML_CUDA_GCN_KQ_MOE=0 off).
+        // The kernel predates the skipped slots (id -1, #33618) and does not write their rows, so dst is zeroed first.
+        // It reads F32 activations and writes an F32 result only.
+        if (!scale_fold && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ggml_cuda_gcn_kq_moe_supported(cc, src0, src1, ids, dst)) {
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+            ggml_cuda_gcn_kq_moe(ctx, src0, src1, ids, dst);
+            return false;
         }
 
         if (use_mmq_few) {
