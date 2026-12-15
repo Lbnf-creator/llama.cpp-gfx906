@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // dense q8_0 MUL_MAT for GCN with 8x4 register tiles (default on GCN, GGML_CUDA_GCN_GEMM=0 disables); returns false if the shape is not covered
 bool ggml_cuda_gcn_q8_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -20,3 +21,9 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
 void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                           const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * up_src0 = nullptr,
                           float glu_limit = INFINITY);
+
+// Castagna's mm_ids helper with per-expert bounds (gcn-mmid-bounds.cu); upstream's helper now emits tile specs instead.
+void ggml_cuda_gcn_launch_mm_ids_bounds(
+        const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
+        int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream,
+        ggml_cuda_pool * pool = nullptr);

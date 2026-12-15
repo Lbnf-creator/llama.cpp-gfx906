@@ -1,7 +1,16 @@
 #include <algorithm>
 #include <vector>
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 #include "moe-vec.cuh"
 #include "mmid.cuh"
+#include "gcn-q8-gemm.cuh"
 #include "vecdotq.cuh"
 #include "unary.cuh"
 
@@ -2410,7 +2419,7 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
         {
             const int si1  = ids->nb[1] / sizeof(int32_t);
             const int sis1 = src1->nb[2] / src1->nb[1];
-            ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
+            ggml_cuda_gcn_launch_mm_ids_bounds((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
                 ne02, ne12, n_used, ne11, si1, sis1, /*write_inverse =*/ false, stream, &ctx.pool());
         }
         const int64_t ne10_padded = GGML_PAD(ne00, 256);
@@ -2653,7 +2662,7 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
     {
         const int si1  = ids->nb[1] / sizeof(int32_t);
         const int sis1 = src1->nb[2] / src1->nb[1];
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
+        ggml_cuda_gcn_launch_mm_ids_bounds((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
             ne02, ne12, n_used, ne11, si1, sis1, /*write_inverse =*/ false, stream, &ctx.pool());
     }
 
@@ -2911,7 +2920,7 @@ template <int ctrl> static __device__ __forceinline__ int moe1_dpp(const int v) 
 static __device__ __forceinline__ float moe1_max8(float v) {
     v = fmaxf(v, __int_as_float(moe1_dpp<0xB1>(__float_as_int(v))));
     v = fmaxf(v, __int_as_float(moe1_dpp<0x4E>(__float_as_int(v))));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 4, WARP_SIZE));
+    v = fmaxf(v, ggml_cuda_shfl_xor(v, 4, WARP_SIZE));
     return v;
 }
 // max over aligned groups of 32 lanes: quad_perm xor 1 / xor 2, row_ror 4 / 8, then swap the 16-lane halves

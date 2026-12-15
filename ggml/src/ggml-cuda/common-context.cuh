@@ -186,6 +186,9 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    int * moe1_counters     = nullptr; // Castagna moe-vec.cu: moe1_down3_q3k per-row-block arrival counters (DeepSeek path)
+    int * gemv1_epi_counter = nullptr; // Castagna moe-vec.cu: multi-matrix gemv1 epilogue arrival counter (DeepSeek path)
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

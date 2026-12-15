@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // MUL_MAT_ID with few tokens per expert (GCN): tokens sorted by expert, tiles of up to 16 tokens, weights read once per tile
 bool ggml_cuda_moe_vec_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
