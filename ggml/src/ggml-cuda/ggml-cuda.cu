@@ -3620,6 +3620,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+#if defined(GGML_USE_HIP)
+    // gfx906 (GCN): the rocBLAS gemv kernel crashes on tiny F32 mat-vec products with odd K
+    // (Inkling 2: m=2304, n=1, k=3). ggml's own vector kernel needs an even K, so these end up
+    // in hipblasGemmStridedBatchedEx. Leave them to the CPU backend.
+    if (op->op == GGML_OP_MUL_MAT) {
+        const int cc_gcn = ggml_cuda_info().devices[dev_ctx->device].cc;
+        if (GGML_CUDA_CC_IS_GCN(cc_gcn) &&
+            op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+            op->src[0]->ne[0] % 2 != 0 && op->src[1]->ne[1] == 1) {
+            return false;
+        }
+    }
+#endif
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -4141,6 +4155,22 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_SOLVE_TRI:
+#if defined(GGML_USE_HIP)
+            // gfx906 (MI50/MI60/Radeon VII): rocBLAS strsm lacks Tensile kernels for this
+            // architecture and crashes with hipErrorInvalidDeviceFunction. The custom
+            // solve_tri_f32_fast kernel handles small dims fine on GPU; only fall back to
+            // CPU for the larger dims that would otherwise hit the broken rocBLAS path.
+            // See https://github.com/ggml-org/llama.cpp/issues/19972
+            {
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                if (GGML_CUDA_CC_IS_GCN(cc)) {
+                    if (op->src[0] && op->src[1]) {
+                        return op->src[0]->ne[0] <= 64 && op->src[1]->ne[0] <= 32;
+                    }
+                    return false;
+                }
+            }
+#endif
             return true;
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
