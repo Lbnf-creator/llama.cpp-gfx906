@@ -246,6 +246,8 @@ static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
 // AR wire size at which the copy-engine path takes over from the chunked-
 // kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
 static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 1024 * 1024; // 1 MB
+// Same with direct peer copies, which need far fewer events per AllReduce.
+static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_PEER = 256 * 1024; // 256 KB
 // Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
 // The /4 keeps ~4 chunks in flight at any moment (good D2H/H2D overlap with
 // the peer); the clamps cover the cases where nbytes/4 is too small (per-
@@ -310,6 +312,7 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
+    bool     peer_copy;      // copy-engine path writes straight into the peer's dev_tmp instead of staging in host memory
     uint64_t call_count;
 
     // Per-device resources.
@@ -422,7 +425,6 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     auto * p = new ggml_cuda_ar_pipeline{};
     p->n_devices        = n_devices;
     p->copy_bytes       = GGML_CUDA_AR_COPY_MAX_BYTES;
-    p->copy_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_THRESHOLD", GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT);
     // 0 = use the per-call heuristic (default).  Non-zero env value forces a
     // fixed chunk size for diagnostics, with a floor at COPY_CHUNK_BYTES_MIN.
     p->copy_chunk_bytes = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_CHUNK_BYTES", 0);
@@ -438,6 +440,35 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
+
+    // Direct GPU-to-GPU copies for the copy-engine path.  Staging in host memory
+    // crosses every PCIe link the same number of times, but D2H and H2D compete
+    // on a GPU's copy engines, which costs almost half the bandwidth when a card
+    // sits on a narrow link.  On by default for HIP if both GPUs can reach each
+    // other; GGML_CUDA_AR_P2P=0/1 overrides.
+#ifdef GGML_USE_HIP
+    const uint64_t peer_copy_default = 1;
+#else
+    const uint64_t peer_copy_default = 0;
+#endif
+    p->peer_copy = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P", peer_copy_default) != 0;
+    for (size_t i = 0; p->peer_copy && i < n_devices; ++i) {
+        const int peer = p->devices[1 - i];
+        int can_access = 0;
+        if (cudaDeviceCanAccessPeer(&can_access, p->devices[i], peer) != cudaSuccess || !can_access) {
+            p->peer_copy = false;
+            break;
+        }
+        ggml_cuda_set_device(p->devices[i]);
+        const cudaError_t rc = cudaDeviceEnablePeerAccess(peer, 0);
+        if (rc != cudaSuccess && rc != cudaErrorPeerAccessAlreadyEnabled) {
+            p->peer_copy = false;
+        }
+        cudaGetLastError(); // "already enabled" is expected for every pipeline after the first; do not leave it sticky
+    }
+
+    p->copy_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_THRESHOLD",
+        p->peer_copy ? GGML_CUDA_AR_COPY_THRESHOLD_PEER : GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT);
 
     // Per-device streams and event pools.
     for (size_t i = 0; i < n_devices; ++i) {
@@ -535,8 +566,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
 
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
-                  "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
-                  __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
+                  "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU, large copies via %s\n",
+                  __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20,
+                  p->peer_copy ? "peer access" : "host memory");
 
     return p;
 }
@@ -713,6 +745,70 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     return true;
 }
 
+// Same contract as copy_impl, but each GPU pushes its contribution directly into
+// the peer's dev_tmp.  One copy per direction, no host staging, no chunking.
+template <typename T_src, typename T_dst>
+static bool ggml_cuda_ar_allreduce_peer_impl(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
+        T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
+        const bool              compute[GGML_CUDA_MAX_DEVICES],
+        int64_t                 ne,
+        size_t                  nbytes) {
+    GGML_ASSERT(p->n_devices == 2);
+    GGML_ASSERT(nbytes <= p->copy_bytes);
+    GGML_ASSERT(ne <= std::numeric_limits<int>::max());
+
+    const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+
+    ggml_backend_cuda_context * cuda_ctx[2] = {};
+
+    for (int i = 0; i < 2; ++i) {
+        const int peer = 1 - i;
+        ggml_cuda_set_device(p->devices[i]);
+        cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
+
+        ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
+
+        // The peer must be done adding the previous contents of its dev_tmp.
+        if (p->dev_tmp_kernel_done_valid) {
+            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[peer]));
+        }
+        if (!compute[i]) {
+            CUDA_CHECK(cudaMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
+        }
+        CUDA_CHECK(cudaMemcpyPeerAsync(
+            p->dev_tmp[peer], p->devices[peer], src_buf[i], p->devices[i], nbytes, p->streams[i]));
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[0], p->streams[i]));
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        const int peer = 1 - i;
+        ggml_cuda_set_device(p->devices[i]);
+
+        // Own copy done: src_buf may be overwritten or reused by the caller.
+        // Peer copy done: dev_tmp[i] holds the peer's contribution.
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].cpy[0]));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[peer][slot].cpy[0]));
+
+        const int block_size = 256;
+        const int n_blocks   = (int) std::min<int64_t>((ne + block_size - 1) / block_size, 1024);
+        ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
+            dst_buf[i],
+            reinterpret_cast<const T_src *>(p->dev_tmp[i]),
+            (int) ne);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
+    }
+    p->dev_tmp_kernel_done_valid = true;
+
+    return true;
+}
+
 // Outer-level chunker: copy_impl handles up to copy_bytes per call (limited by
 // the host_large / dev_tmp allocation size).  When the full AR exceeds that,
 // slice the tensor into copy_bytes-sized pieces and call copy_impl repeatedly.
@@ -741,8 +837,9 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
             src[i] = src_buf[i] + outer_start;
             dst[i] = dst_buf[i] + outer_start;
         }
-        ok = ggml_cuda_ar_allreduce_copy_impl<T_src, T_dst>(
-            p, backends, src, dst, compute, outer_ne, outer_nbytes);
+        ok = p->peer_copy ?
+            ggml_cuda_ar_allreduce_peer_impl<T_src, T_dst>(p, backends, src, dst, compute, outer_ne, outer_nbytes) :
+            ggml_cuda_ar_allreduce_copy_impl<T_src, T_dst>(p, backends, src, dst, compute, outer_ne, outer_nbytes);
     }
     return ok;
 }
