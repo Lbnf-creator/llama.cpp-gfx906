@@ -210,9 +210,23 @@ struct common_speculative_adaptive {
         i_seen.assign(n_hi + 1, -1);
     }
 
-    // a new request: the time since the last round is no round time
+    // a new request can be of a very different kind: go back to a medium length and trust the old acceptance less,
+    // the measured times stay valid
     void begin() {
-        t_last_us = 0;
+        t_last_us = 0; // the time since the last round is no round time
+        if (n_hi == 0) {
+            return;
+        }
+        for (int i = 0; i < n_hi; ++i) {
+            acc[i] *= 0.1;
+            tot[i] *= 0.1;
+        }
+        const int n = std::min(std::max(3, n_lo), n_hi);
+        if (n != n_cur) {
+            n_cur = n;
+            t_last.clear();
+        }
+        n_held = 0;
     }
 
     bool fresh(int n) const {
