@@ -173,6 +173,127 @@ bool common_speculative_are_compatible(
 
 using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
 
+// Picks the draft length of one sequence that yields the most tokens per second.
+//
+// The expected number of tokens of a round comes from the recent acceptance rate of each draft position, its cost
+// from the measured time between two rounds. Both vary a lot: code edits accept nearly everything, prose hardly
+// anything. The length changes only every few rounds, because each change of the batch shape has a cost of its own.
+struct common_speculative_adaptive {
+    static constexpr int    N_WARMUP = 4;     // slow rounds after a change: new batch shape, backends record their graphs
+    static constexpr int    N_HOLD   = 9;     // rounds between two decisions
+    static constexpr int    N_FRESH  = 256;   // rounds after which a measured time counts as outdated
+    static constexpr double DECAY    = 0.96;  // per round, weight of the older acceptance counts
+    static constexpr double SLOPE    = 0.13;  // assumed relative cost of one more draft token until it is measured
+    static constexpr double MIN_GAIN = 1.03;  // predicted speedup that is worth a change
+
+    int n_lo  = 1;
+    int n_hi  = 0; // 0: not initialized
+    int n_cur = 0;
+
+    int     n_held    = 0;
+    int64_t i_round   = 0;
+    int64_t t_last_us = 0;  // start of the previous round, 0 if there is none to measure
+    int     n_last    = -1; // draft length of the previous round
+
+    std::vector<double>  acc, tot;  // decayed counts per draft position: accepted, reached
+    std::vector<double>  t_round;   // time of a round per draft length
+    std::vector<double>  t_last;    // latest round times at the current draft length
+    std::vector<int64_t> i_seen;    // round of the last measurement per draft length, -1 if none
+
+    void init(int n_min, int n_max) {
+        n_hi  = std::max(1, n_max);
+        n_lo  = std::min(std::max(1, n_min), n_hi);
+        n_cur = std::min(std::max(3, n_lo), n_hi);
+        acc.assign(n_hi, 0.0);
+        tot.assign(n_hi, 0.0);
+        t_round.assign(n_hi + 1, 0.0);
+        i_seen.assign(n_hi + 1, -1);
+    }
+
+    // a new request: the time since the last round is no round time
+    void begin() {
+        t_last_us = 0;
+    }
+
+    bool fresh(int n) const {
+        return i_seen[n] >= 0 && i_round - i_seen[n] < N_FRESH;
+    }
+
+    double cost(int n) const {
+        if (fresh(n)) {
+            return t_round[n];
+        }
+        for (int d = 1; d < n_hi; ++d) {
+            for (const int m : { n - d, n + d }) {
+                if (m >= n_lo && m <= n_hi && fresh(m)) {
+                    return t_round[m] * (1.0 + SLOPE * n) / (1.0 + SLOPE * m);
+                }
+            }
+        }
+        return 1.0 + SLOPE * n;
+    }
+
+    // called before a draft; alone: no other sequence shares the round, so its time can be attributed
+    int next(int64_t t_now_us, bool alone) {
+        ++i_round;
+
+        // the median ignores hiccups such as a network stall of the client
+        if (alone && t_last_us > 0 && n_last == n_cur && n_held > N_WARMUP) {
+            if (t_last.size() >= 9) {
+                t_last.erase(t_last.begin());
+            }
+            t_last.push_back((double) (t_now_us - t_last_us));
+            std::vector<double> tmp = t_last;
+            std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
+            t_round[n_cur] = tmp[tmp.size() / 2];
+            i_seen [n_cur] = i_round;
+        }
+        t_last_us = alone ? t_now_us : 0;
+
+        if (++n_held > N_HOLD) {
+            // unmeasured lengths are approached one step at a time
+            double best = 0.0, cur = 0.0, len = 1.0, reach = 1.0, rate = 0.5;
+            int n_best = n_cur;
+            for (int n = 1; n <= n_hi; ++n) {
+                // positions without data inherit the rate of the position before
+                rate   = (acc[n - 1] + 2.0 * rate) / (tot[n - 1] + 2.0);
+                reach *= rate;
+                len   += reach;
+                if (n < n_lo) {
+                    continue;
+                }
+                const double v = len / cost(n);
+                if (n == n_cur) {
+                    cur = v;
+                }
+                if (v > best && (fresh(n) || std::abs(n - n_cur) <= 1)) {
+                    best   = v;
+                    n_best = n;
+                }
+            }
+            if (n_best != n_cur && best > MIN_GAIN * cur) {
+                n_cur  = n_best;
+                n_held = 1;
+                t_last.clear();
+            }
+        }
+
+        return n_cur;
+    }
+
+    void accept(int n_draft, int n_accepted) {
+        n_last = n_draft;
+        for (int i = 0; i < n_hi; ++i) {
+            acc[i] *= DECAY;
+            tot[i] *= DECAY;
+        }
+        for (int i = 0; i < std::min(n_draft, n_hi) && i <= n_accepted; ++i) {
+            tot[i] += 1.0;
+            acc[i] += i < n_accepted ? 1.0 : 0.0;
+        }
+    }
+};
+
 // state of an implementation of speculative decoding
 //
 // each implementation has a unique type and a state that is implementation-specific
@@ -1741,7 +1862,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2421,7 +2542,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2953,6 +3074,11 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // per-sequence draft length control, empty if disabled
+    std::vector<common_speculative_adaptive> adaptive;
+    std::vector<int32_t>                     n_drafted;
+    int32_t                                  n_min = 0;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3557,6 +3683,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .adaptive    = */ std::vector<common_speculative_adaptive>(params.draft.adaptive ? n_seq : 0),
+        /* .n_drafted   = */ std::vector<int32_t>(n_seq, 0),
+        /* .n_min       = */ params.draft.n_min,
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3609,6 +3738,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->adaptive.size()) {
+        spec->adaptive[seq_id].begin();
+    }
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -3637,6 +3770,8 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    int n_drafting_all = 0;
+
     {
         int n_drafting = 0;
 
@@ -3651,9 +3786,29 @@ void common_speculative_draft(common_speculative * spec) {
         if (n_drafting == 0) {
             return;
         }
+        n_drafting_all = n_drafting;
     }
 
     for (auto & impl : spec->impls) {
+        const bool adapt = !spec->adaptive.empty() &&
+            (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+        std::vector<int32_t> n_max_caller;
+        if (adapt) {
+            n_max_caller.resize(dparams.size());
+            for (size_t i = 0; i < dparams.size(); ++i) {
+                auto & dp = dparams[i];
+                n_max_caller[i] = dp.n_max;
+                if (dp.drafting) {
+                    auto & ad = spec->adaptive[i];
+                    if (ad.n_hi == 0) {
+                        ad.init(spec->n_min, impl->n_max);
+                    }
+                    const int32_t n = ad.next(ggml_time_us(), n_drafting_all == 1);
+                    dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, n) : n;
+                }
+            }
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
@@ -3687,6 +3842,10 @@ void common_speculative_draft(common_speculative * spec) {
                     }
                 }
 
+                if (adapt) {
+                    spec->n_drafted[seq_id] = (int32_t) result.size();
+                }
+
                 if (!result.empty()) {
                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
                             common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
@@ -3703,6 +3862,10 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting) {
                 n_drafting++;
             }
+        }
+
+        for (size_t i = 0; i < n_max_caller.size(); ++i) {
+            dparams[i].n_max = n_max_caller[i];
         }
 
         if (n_drafting == 0) {
@@ -3746,6 +3909,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+
+        if (!spec->adaptive.empty() && spec->n_drafted[seq_id] > 0) {
+            spec->adaptive[seq_id].accept(spec->n_drafted[seq_id], n_accepted);
+            spec->n_drafted[seq_id] = 0;
+        }
     }
 
     // accept with the rest of the implementations, using is_other == true
