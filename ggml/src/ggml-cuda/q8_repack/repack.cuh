@@ -1,4 +1,4 @@
-// Public API for the repacked-weight matmul path (gfx906, dense MUL_MAT only).
+// Public API for the repacked-weight matmul path (gfx906, MUL_MAT and MUL_MAT_ID).
 // Ported from https://github.com/mxxm-t/mx-llama.cpp
 #pragma once
 
@@ -54,6 +54,16 @@ inline void ggml_cuda_mul_mat_repacked(
     GGML_ABORT("repacked weights are unavailable on MUSA");
 }
 
+inline void ggml_cuda_mul_mat_id_repacked(
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    GGML_ABORT("repacked weights are unavailable on MUSA");
+}
+
+inline bool ggml_cuda_repack_try_fuse_glu_id(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *,
+        const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
 inline void ggml_cuda_mul_mat_vec_repacked_fused(
         ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
         const ggml_cuda_mm_fusion_args_host *) {
@@ -92,6 +102,14 @@ bool ggml_cuda_repack_mmv_fusion_supported(const ggml_tensor * src0);
 
 void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+// Expert weights, repacked only with GGML_CUDA_REPACK_MOE=1.
+void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+
+// Computes glu(gate * src1, up * src1) of the experts in one launch if both weights are repacked and the batch is narrow.
+bool ggml_cuda_repack_try_fuse_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
+    const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu);
 
 void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,

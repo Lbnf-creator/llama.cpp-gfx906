@@ -3650,11 +3650,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
-    // Repacked weights can only be read as src0 of a dense MUL_MAT. Reject every other use, so that
-    // the loader keeps e.g. embeddings and expert weights in the canonical layout.
+    // Repacked weights can only be read as src0 of a MUL_MAT (2D) or MUL_MAT_ID (3D). Reject every other use, so that
+    // the loader keeps e.g. embeddings in the canonical layout.
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda_repack(op->src[i]->buffer->buft)) {
-            if (i != 0 || op->op != GGML_OP_MUL_MAT || op->src[i]->buffer->buft->device != dev ||
+            const bool is_id = op->op == GGML_OP_MUL_MAT_ID;
+            if (i != 0 || (!is_id && op->op != GGML_OP_MUL_MAT) || is_id != (ggml_n_dims(op->src[0]) == 3) || op->src[i]->buffer->buft->device != dev ||
                     !ggml_cuda_repack_mul_mat_should_fire(op->src[0]) ||
                     op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
                 return false;

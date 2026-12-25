@@ -10,12 +10,18 @@
 #include <map>
 #include <mutex>
 
+static bool repack_env(const char * name, const bool def) {
+    const char * env = getenv(name);
+    return env == nullptr ? def : atoi(env) != 0;
+}
+
+static bool repack_tiles_enabled() {
+    static const bool enabled = repack_env("GGML_CUDA_REPACK_TILES", true);
+    return enabled;
+}
+
 bool ggml_cuda_repack_tensor_tiled(const ggml_tensor * t) {
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_CUDA_REPACK_TILES");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    if (!enabled || t->view_src != nullptr || ggml_n_dims(t) != 2 || !ggml_is_contiguous(t) || t->ne[1] % 64 != 0) {
+    if (!repack_tiles_enabled() || t->view_src != nullptr || ggml_n_dims(t) != 2 || !ggml_is_contiguous(t) || t->ne[1] % 64 != 0) {
         return false;
     }
     switch (t->type) {
@@ -40,8 +46,20 @@ bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
     }
     // Views are never in repacked layout (the scale-plane offset needs the FULL ne1).
     if (t->view_src != nullptr) return false;
-    // MoE expert weights (3D) stay canonical, MUL_MAT_ID has no repacked path here.
-    if (ggml_n_dims(t) != 2 || !ggml_is_contiguous(t)) {
+    if (!ggml_is_contiguous(t)) {
+        return false;
+    }
+    if (ggml_n_dims(t) == 3) {
+        // MoE expert weights, only read by MUL_MAT_ID
+        static const bool moe = repack_env("GGML_CUDA_REPACK_MOE", false);
+        if (!moe) {
+            return false;
+        }
+    } else if (ggml_n_dims(t) != 2) {
+        return false;
+    } else if (repack_tiles_enabled() && t->type != GGML_TYPE_Q5_1 && t->type != GGML_TYPE_IQ4_NL && t->type != GGML_TYPE_MXFP4) {
+        // A type with tiles whose shape does not fit them, e.g. the 260 rows of hc_*_down_inject in Qwen 4.
+        // The planes are slow for batches of 9 to about 100 columns, so keep the canonical layout.
         return false;
     }
     switch (t->type) {
@@ -73,6 +91,9 @@ bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0) {
     }
     // only the two-plane layouts can be spliced for a view, see repack_view_get_cached
     const ggml_tensor * base = src0->view_src;
+    if (base != nullptr && ggml_n_dims(base) == 3) {
+        return false;
+    }
     if (base != nullptr && ggml_cuda_repack_tensor_tiled(base)) {
         return ggml_cuda_tiles_readable(src0);
     }

@@ -1503,6 +1503,7 @@ struct llama_model::impl {
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
+    std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list_plain; // without the extra buffer types
 
     struct layer_dev {
         ggml_backend_dev_t dev;
@@ -1931,6 +1932,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
+
+        buft_list_t buft_list_plain = make_gpu_buft_list(dev.dev, split_mode, tensor_split, false);
+        buft_list_plain.insert(buft_list_plain.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
+        pimpl->gpu_buft_list_plain.emplace(dev.dev, std::move(buft_list_plain));
     }
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -2584,6 +2589,20 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+
+        // A shared expert of the same type as the routed experts is computed together with them in one kernel,
+        // which reads the default layout. This saves more than the repacked layout of so small a weight.
+        if (tn.tensor == LLM_TENSOR_FFN_UP_SHEXP || tn.tensor == LLM_TENSOR_FFN_GATE_SHEXP) {
+            const llm_tensor exps = tn.tensor == LLM_TENSOR_FFN_UP_SHEXP ? LLM_TENSOR_FFN_UP_EXPS : LLM_TENSOR_FFN_GATE_EXPS;
+            const ggml_tensor * m_shexp = ml.get_tensor_meta(tn.str().c_str());
+            const ggml_tensor * m_exps  = ml.get_tensor_meta(LLM_TN_IMPL(tn.arch, exps, tn.suffix, tn.bid, tn.xid).str().c_str());
+            const ggml_backend_dev_t dev = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).dev : pimpl->dev_output.dev;
+            const auto plain = pimpl->gpu_buft_list_plain.find(dev);
+            if (m_shexp && m_exps && plain != pimpl->gpu_buft_list_plain.end() && m_shexp->type == m_exps->type &&
+                    m_shexp->ne[0] == m_exps->ne[0] && m_shexp->ne[1] == m_exps->ne[1]) {
+                buft_list_layer = &plain->second;
+            }
+        }
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,

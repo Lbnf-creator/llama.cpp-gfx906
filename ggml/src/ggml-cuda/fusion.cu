@@ -27,7 +27,6 @@
 #include <initializer_list>
 #include <unordered_map>
 
-// the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 // The fused repack epilogue implements SWIGLU, GEGLU and SWIGLU_OAI at its fixed alpha 1.702 and limit 7.0.
 static bool ggml_cuda_repack_fusion_glu_ok(const ggml_tensor * glu) {
     switch (ggml_get_glu_op(glu)) {
@@ -41,6 +40,7 @@ static bool ggml_cuda_repack_fusion_glu_ok(const ggml_tensor * glu) {
     }
 }
 
+// the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
     return s && s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) &&
@@ -234,13 +234,15 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
         return (a == graph->nodes[idx] && b == graph->nodes[idx + 1]) ||
                (b == graph->nodes[idx] && a == graph->nodes[idx + 1]);
     };
+    // the fused kernel reads the canonical layout
+    for (const ggml_tensor * mm : { up, gate, shared_up, shared_gate }) {
+        if (ggml_cuda_repack_mul_mat_should_fire(mm->src[0])) {
+            return false;
+        }
+    }
     // only batch-size independent checks here: graph_optimize must produce the same graph topology for every ubatch
     // size, otherwise ggml-alloc has to re-reserve (and the scheduler to synchronize) at runtime.
     // the MMVQ batch size check is done in ggml_cuda_try_fuse
-    // the shared expert is dense and can be repacked, the fused kernel reads the canonical layout
-    if (ggml_cuda_repack_mul_mat_should_fire(shared_up->src[0]) || ggml_cuda_repack_mul_mat_should_fire(shared_gate->src[0])) {
-        return false;
-    }
     if (!is_pair(gate, up, routed_idx) || !is_pair(shared_gate, shared_up, shared_idx) ||
             !ggml_cuda_should_fuse_mul_mat(up, gate, routed) ||
             !ggml_cuda_should_fuse_mul_mat(shared_up, shared_gate, shared) ||
@@ -2587,6 +2589,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
             // up and gate can differ in type, so either one can be repacked
             if (ggml_cuda_repack_mul_mat_should_fire(src0) || ggml_cuda_repack_mul_mat_should_fire(gate->src[0])) {
+                if (ids != nullptr && ggml_cuda_repack_fusion_glu_ok(glu) &&
+                        ggml_cuda_repack_try_fuse_glu_id(*cuda_ctx, src0, gate->src[0], src1, ids, glu)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
                 if (ids == nullptr && ggml_cuda_repack_fusion_glu_ok(glu) &&
                         ggml_cuda_repack_try_fuse_glu_tiles(*cuda_ctx, src0, gate->src[0], src1, glu)) {
                     fused_mul_mat_vec = true;
