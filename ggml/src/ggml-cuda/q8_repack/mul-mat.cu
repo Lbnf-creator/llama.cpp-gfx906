@@ -2,6 +2,7 @@
 // the mat-vec (single token) or tiled GEMM (multi-token) path per 2D slice.
 #include "repack.cuh"
 #include "repack-common.cuh"
+#include "tiles.cuh"
 #include "repack-kernels.cuh"
 #include "../quantize.cuh"
 #include "../mmq.cuh"
@@ -18,6 +19,10 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
 
 void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_repack_tensor_tiled(src0->view_src ? src0->view_src : src0)) {
+        ggml_cuda_mul_mat_tiles(ctx, src0, src1, dst);
+        return;
+    }
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(src1->nb[0] == sizeof(float));

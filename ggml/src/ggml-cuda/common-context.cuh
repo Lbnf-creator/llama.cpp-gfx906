@@ -196,6 +196,15 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // Counters of the tiled mat-vecs that split the row over several blocks (q8_repack/tiles-*.cu), zero between launches.
+    // Allocated before the first graph on gfx906, nullptr on all other devices.
+    static constexpr int TILE_SPLITK_MAX_SLOTS = 1024;
+    uint32_t * tile_splitk_cnts = nullptr;
+
+    uint32_t * tile_splitk_counters() {
+        return tile_splitk_cnts ? tile_splitk_cnts + (size_t) curr_stream_no * TILE_SPLITK_MAX_SLOTS : nullptr;
+    }
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 

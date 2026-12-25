@@ -2,6 +2,7 @@
 // repack routine, and the persistent per-view cache shared by dense and MoE paths.
 #include "repack.cuh"
 #include "repack-common.cuh"
+#include "tiles.cuh"
 
 #include <cstdlib>
 
@@ -9,7 +10,34 @@
 #include <map>
 #include <mutex>
 
+bool ggml_cuda_repack_tensor_tiled(const ggml_tensor * t) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_REPACK_TILES");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || t->view_src != nullptr || ggml_n_dims(t) != 2 || !ggml_is_contiguous(t) || t->ne[1] % 64 != 0) {
+        return false;
+    }
+    switch (t->type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return t->ne[0] % 256 == 0;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q8_0:
+            return t->ne[0] % 128 == 0;
+        default:
+            return false;
+    }
+}
+
 bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
+    if (ggml_cuda_repack_tensor_tiled(t)) {
+        return true;
+    }
     // Views are never in repacked layout (the scale-plane offset needs the FULL ne1).
     if (t->view_src != nullptr) return false;
     // MoE expert weights (3D) stay canonical, MUL_MAT_ID has no repacked path here.
@@ -45,12 +73,18 @@ bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0) {
     }
     // only the two-plane layouts can be spliced for a view, see repack_view_get_cached
     const ggml_tensor * base = src0->view_src;
+    if (base != nullptr && ggml_cuda_repack_tensor_tiled(base)) {
+        return ggml_cuda_tiles_readable(src0);
+    }
     return base != nullptr && ggml_cuda_repack_tensor_supported(base) && src0->ne[0] == base->ne[0] &&
         (base->type == GGML_TYPE_Q8_0 || base->type == GGML_TYPE_MXFP4 || base->type == GGML_TYPE_IQ4_NL);
 }
 
 bool ggml_cuda_repack_mmv_fusion_supported(const ggml_tensor * src0) {
     const ggml_tensor * t = src0->view_src != nullptr ? src0->view_src : src0;
+    if (ggml_cuda_repack_tensor_tiled(t)) {
+        return false; // has its own fused kernels, see ggml_cuda_repack_try_fuse_glu_tiles
+    }
     static const bool all_types = [] {
         const char * env = getenv("GGML_CUDA_REPACK_DENSE_FUSION");
         return env != nullptr && atoi(env) != 0;

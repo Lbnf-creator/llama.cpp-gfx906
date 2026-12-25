@@ -24,6 +24,15 @@ inline bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor *) {
     return false;
 }
 
+inline bool ggml_cuda_repack_tensor_tiled(const ggml_tensor *) {
+    return false;
+}
+
+inline bool ggml_cuda_repack_try_fuse_glu_tiles(
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
 inline void ggml_cuda_repack_set_tensor_async(
         int, cudaStream_t, ggml_tensor *, const void *, size_t, size_t) {
     GGML_ABORT("repacked weights are unavailable on MUSA");
@@ -60,6 +69,14 @@ ggml_backend_buffer_type_t ggml_backend_cuda_repack_buffer_type(int device);
 bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t);
 
 bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0);
+
+// Whether the tensor is stored in 64-row tiles (tiles-*.cu) and not in planes. Depends on type and shape only.
+// GGML_CUDA_REPACK_TILES=0 goes back to the planes.
+bool ggml_cuda_repack_tensor_tiled(const ggml_tensor * t);
+
+// Computes glu(gate * src1, up * src1) in one launch if both weights are tiled and a kernel exists for this batch size.
+bool ggml_cuda_repack_try_fuse_glu_tiles(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * src1, ggml_tensor * glu);
 
 // Async-upload path: canonical chunks stage into per-device scratch and the
 // device-side repack kernel runs when the tensor completes. The scratch is

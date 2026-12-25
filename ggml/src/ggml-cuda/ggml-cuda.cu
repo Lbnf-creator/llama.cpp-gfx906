@@ -1037,6 +1037,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (tile_splitk_cnts != nullptr) {
+        CUDA_CHECK(cudaFree(tile_splitk_cnts));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2644,6 +2647,13 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+#if defined(GGML_USE_HIP)
+    // hipGraphExecUpdate takes new kernel argument memory on every call and frees it only when the executable is
+    // destroyed, so an executable that stays in use grows without bound (ROCm/rocm-systems#10713).
+    CUDA_CHECK(cudaGraphExecDestroy(instance));
+    instance.handle = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+#else
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
@@ -2667,6 +2677,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
+#endif // defined(GGML_USE_HIP)
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -2964,6 +2975,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // wait for pending uploads of repacked weights and free their staging memory (cheap no-op afterwards)
     ggml_cuda_repack_async_release(cuda_ctx->device);
+
+#if defined(GGML_USE_HIP)
+    // not during a graph capture, so not on first use
+    if (cuda_ctx->tile_splitk_cnts == nullptr && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VEGA20) {
+        const size_t nbytes = (size_t) GGML_CUDA_MAX_STREAMS * ggml_backend_cuda_context::TILE_SPLITK_MAX_SLOTS * sizeof(uint32_t);
+        CUDA_CHECK(cudaMalloc((void **) &cuda_ctx->tile_splitk_cnts, nbytes));
+        CUDA_CHECK(cudaMemsetAsync(cuda_ctx->tile_splitk_cnts, 0, nbytes, cuda_ctx->stream(cuda_ctx->device, 0)));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream(cuda_ctx->device, 0)));
+    }
+#endif // defined(GGML_USE_HIP)
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

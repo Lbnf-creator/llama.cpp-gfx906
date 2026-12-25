@@ -2587,6 +2587,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
             // up and gate can differ in type, so either one can be repacked
             if (ggml_cuda_repack_mul_mat_should_fire(src0) || ggml_cuda_repack_mul_mat_should_fire(gate->src[0])) {
+                if (ids == nullptr && ggml_cuda_repack_fusion_glu_ok(glu) &&
+                        ggml_cuda_repack_try_fuse_glu_tiles(*cuda_ctx, src0, gate->src[0], src1, glu)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
                 if (ids == nullptr && glu->ne[1] == 1 && src0->type == gate->src[0]->type &&
                         ggml_cuda_repack_mmv_fusion_supported(src0) && ggml_cuda_repack_mmv_fusion_supported(gate->src[0]) &&
                         ggml_cuda_repack_fusion_glu_ok(glu)) {

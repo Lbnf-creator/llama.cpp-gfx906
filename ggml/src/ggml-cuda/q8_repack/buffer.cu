@@ -4,6 +4,7 @@
 // decided by ggml_cuda_repack_tensor_supported().
 #include "repack.cuh"
 #include "repack-common.cuh"
+#include "tiles.cuh"
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
 
@@ -403,7 +404,11 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
     CUDA_CHECK(cudaMemcpyAsync(st.scratch + offset, data, size, cudaMemcpyHostToDevice, stream));
     st.received += size;
 
-    if (st.received == total) {
+    if (st.received == total && ggml_cuda_repack_tensor_tiled(tensor)) {
+        ggml_cuda_tiles_upload(tensor, st.scratch, stream);
+        st.cur      = nullptr;
+        st.received = 0;
+    } else if (st.received == total) {
         const int64_t ne0      = tensor->ne[0];
         const int64_t ne1      = tensor->ne[1];
         const int64_t ne2      = tensor->ne[2];
@@ -534,7 +539,8 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
     const size_t t_nbytes = ggml_nbytes(tensor);
     repack_witness(tensor, ctx->device);
 
-    if (offset != 0 || size != t_nbytes) {
+    // tiles are only converted on the device
+    if (offset != 0 || size != t_nbytes || ggml_cuda_repack_tensor_tiled(tensor)) {
         // Partial write (the meta splitter under -sm tensor): accumulate into a
         // persistent per-device host staging buffer - grown on demand, never
         // zero-filled, never freed between tensors - then repack once complete.
@@ -653,6 +659,9 @@ static size_t ggml_backend_cuda_repack_buffer_type_get_alignment(ggml_backend_bu
 static size_t ggml_backend_cuda_repack_buffer_type_get_alloc_size(
         ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     GGML_UNUSED(buft);
+    if (ggml_cuda_repack_tensor_tiled(tensor)) {
+        return ggml_nbytes(tensor);
+    }
     if (ggml_cuda_repack_tensor_supported(tensor)) {
         return repack_gcn_nbytes(tensor->type, tensor->ne[0], tensor->ne[1]) * tensor->ne[2];
     }
