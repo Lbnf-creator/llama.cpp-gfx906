@@ -27,6 +27,8 @@ static std::vector<float> run(ggml_backend_t backend, ggml_backend_buffer_type_t
     ggml_context * cg = ggml_init(ip);
     ggml_tensor * w = ggml_new_tensor_3d(cw, type, ne0, ne1, id ? ep.n_expert : 1);
     ggml_tensor * g = glu ? ggml_new_tensor_3d(cw, type, ne0, ne1, id ? ep.n_expert : 1) : nullptr;
+    // the canonical mat-vec reads whole row blocks, with odd row counts it reads (and discards) rows past the weight
+    if (!strstr(ggml_backend_buft_name(wbuft), "Repacked")) { ggml_new_tensor_2d(cw, type, ne0, 16); }
     // rows that do not start or end on a tile
     ggml_tensor * wv = view ? ggml_view_2d(cw, w, ne0, ne1 - 101, w->nb[1], 70*w->nb[1]) : w;
     ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, wbuft);
