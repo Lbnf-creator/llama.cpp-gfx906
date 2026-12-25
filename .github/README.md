@@ -13,7 +13,7 @@ Two Instinct MI50 16 GB, ROCm 7.1.0, tokens per second:
 | model | setting | new text | code edit | long prompt |
 |---|---|---:|---:|---:|
 | Qwen4-35B-A3B Q4_K_M | no draft | 67 | 66 | 1720 |
-| | **MTP, adaptive draft length** | **73** | **150** | **1753** |
+| | **MTP, adaptive draft length** | **81** | **158** | **1695** |
 | Muse Glimmer 1.5 30B Q5_K_M | no draft, `-sm layer` | 31 | 31 | 638 |
 | | **DFlash-2, adaptive draft length, `-sm tensor`** | **53** | **113** | **496** |
 
@@ -53,7 +53,7 @@ cmake --build build --config Release -j 14
 
 # Qwen4-35B-A3B on two 16 GB cards, downloads about 35 GB
 build/bin/llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --no-mmproj -ngl 99 -sm layer -np 1 -c 65536 --jinja \
-    --spec-type draft-mtp --spec-draft-n-max 6 --spec-draft-adaptive
+    -ot per_layer_token_embd=CPU --min-p 0 --spec-type draft-mtp --spec-draft-n-max 6 --spec-draft-adaptive
 ```
 
 Then open `http://localhost:8080`. The commands for Muse Glimmer are in the [guide](../docs/gfx906.md#run).
