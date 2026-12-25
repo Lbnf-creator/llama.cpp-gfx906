@@ -1,3 +1,4 @@
+#include "q8_repack/repack.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -27,6 +28,19 @@
 #include <unordered_map>
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
+// The fused repack epilogue implements SWIGLU, GEGLU and SWIGLU_OAI at its fixed alpha 1.702 and limit 7.0.
+static bool ggml_cuda_repack_fusion_glu_ok(const ggml_tensor * glu) {
+    switch (ggml_get_glu_op(glu)) {
+        case GGML_GLU_OP_SWIGLU:
+        case GGML_GLU_OP_GEGLU:
+            return true;
+        case GGML_GLU_OP_SWIGLU_OAI:
+            return ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f;
+        default:
+            return false;
+    }
+}
+
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
     return s && s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) &&
@@ -120,6 +134,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    // the canonical kernels cannot read repacked weights
+    if (ggml_cuda_repack_mul_mat_should_fire(src0) || (gate && ggml_cuda_repack_mul_mat_should_fire(gate->src[0]))) {
+        return false;
+    }
+
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     bool use_mul_mat_vec_f =
@@ -157,6 +176,11 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    // the canonical kernels cannot read repacked weights
+    if (ggml_cuda_repack_mul_mat_should_fire(src0)) {
+        return false;
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -213,6 +237,10 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     // only batch-size independent checks here: graph_optimize must produce the same graph topology for every ubatch
     // size, otherwise ggml-alloc has to re-reserve (and the scheduler to synchronize) at runtime.
     // the MMVQ batch size check is done in ggml_cuda_try_fuse
+    // the shared expert is dense and can be repacked, the fused kernel reads the canonical layout
+    if (ggml_cuda_repack_mul_mat_should_fire(shared_up->src[0]) || ggml_cuda_repack_mul_mat_should_fire(shared_gate->src[0])) {
+        return false;
+    }
     if (!is_pair(gate, up, routed_idx) || !is_pair(shared_gate, shared_up, shared_idx) ||
             !ggml_cuda_should_fuse_mul_mat(up, gate, routed) ||
             !ggml_cuda_should_fuse_mul_mat(shared_up, shared_gate, shared) ||
@@ -248,6 +276,11 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) ||
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
+        return false;
+    }
+
+    // the canonical kernels cannot read repacked weights
+    if (ggml_cuda_repack_mul_mat_should_fire(x_up) || ggml_cuda_repack_mul_mat_should_fire(gate->src[0])) {
         return false;
     }
 
@@ -2500,6 +2533,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src1 = up_n->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up_n->src[2] : nullptr;
 
+            // up and gate can differ in type, so either one can be repacked
+            if (ggml_cuda_repack_mul_mat_should_fire(src0) || ggml_cuda_repack_mul_mat_should_fire(gate_n->src[0])) {
+                continue;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
@@ -2546,6 +2584,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+
+            // up and gate can differ in type, so either one can be repacked
+            if (ggml_cuda_repack_mul_mat_should_fire(src0) || ggml_cuda_repack_mul_mat_should_fire(gate->src[0])) {
+                if (ids == nullptr && glu->ne[1] == 1 && src0->type == gate->src[0]->type &&
+                        ggml_cuda_repack_mmv_fusion_supported(src0) && ggml_cuda_repack_mmv_fusion_supported(gate->src[0]) &&
+                        ggml_cuda_repack_fusion_glu_ok(glu)) {
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.gate   = gate->src[0];
+                    fusion_data.glu_op = ggml_get_glu_op(glu);
+
+                    ggml_cuda_mul_mat_vec_repacked_fused(*cuda_ctx, src0, src1, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+                continue;
+            }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
@@ -2650,6 +2705,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.x_bias = bias_tensor;
+
+        if (ggml_cuda_repack_mul_mat_should_fire(src0)) {
+            if (op == GGML_OP_MUL_MAT && mm_node->ne[1] == 1 && ggml_cuda_repack_mmv_fusion_supported(src0)) {
+                ggml_cuda_mul_mat_vec_repacked_fused(*cuda_ctx, src0, src1, bias_node, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 2;
+                break;
+            }
+            continue;
+        }
 
         // MMVF reads all of src1 while it writes the result
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node) && !ggml_cuda_tensors_overlap(bias_node, src1)) {

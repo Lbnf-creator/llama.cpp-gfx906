@@ -1,4 +1,5 @@
 #include "ggml-cuda.h"
+#include "ggml-cuda/q8_repack/repack.cuh"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -1453,6 +1454,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    if (err != cudaSuccess && ggml_cuda_repack_try_release_scratch(buft_ctx->device)) {
+        // the staging memory of the repacked weights lives until the first graph compute
+        (void)cudaGetLastError();
+        err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -2956,6 +2962,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // wait for pending uploads of repacked weights and free their staging memory (cheap no-op afterwards)
+    ggml_cuda_repack_async_release(cuda_ctx->device);
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -3620,6 +3629,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+    // Repacked weights can only be read as src0 of a dense MUL_MAT. Reject every other use, so that
+    // the loader keeps e.g. embeddings and expert weights in the canonical layout.
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda_repack(op->src[i]->buffer->buft)) {
+            if (i != 0 || op->op != GGML_OP_MUL_MAT || op->src[i]->buffer->buft->device != dev ||
+                    !ggml_cuda_repack_mul_mat_should_fire(op->src[0]) ||
+                    op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+        }
+    }
+
 #if defined(GGML_USE_HIP)
     // gfx906 (GCN): the rocBLAS gemv kernel crashes on tiny F32 mat-vec products with odd K
     // (Inkling 2: m=2304, n=1, k=3). ggml's own vector kernel needs an even K, so these end up
@@ -4193,7 +4214,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    return ((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_repack(buft)) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -4378,6 +4399,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        static ggml_backend_dev_get_extra_bufts_t fct = [](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t * {
+            static std::mutex mutex;
+            static ggml_backend_buffer_type_t bufts[GGML_CUDA_MAX_DEVICES][2] = {};
+            std::lock_guard<std::mutex> lock(mutex);
+            const int device = ((ggml_backend_cuda_device_context *) dev->context)->device;
+            bufts[device][0] = ggml_backend_cuda_repack_buffer_type(device);
+            return bufts[device];
+        };
+        return (void *)fct;
     }
     return nullptr;
 }
