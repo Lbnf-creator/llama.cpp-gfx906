@@ -1,5 +1,7 @@
 # llama.cpp
 
+> Fork with faster kernels for AMD gfx906 (MI50, MI60, Radeon VII): see [docs/gfx906.md](docs/gfx906.md).
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
