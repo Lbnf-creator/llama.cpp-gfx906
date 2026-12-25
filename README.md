@@ -1,6 +1,16 @@
 # llama.cpp
 
-> Fork with faster kernels for AMD gfx906 (MI50, MI60, Radeon VII): see [docs/gfx906.md](docs/gfx906.md).
+> [!NOTE]
+> **This fork makes llama.cpp faster on AMD Instinct MI50, MI60 and Radeon VII (gfx906, ROCm/HIP).** It adds kernels for
+> quantized dense and mixture of experts models, direct card-to-card exchange for `-sm tensor` and an adaptive draft length.
+>
+> | two MI50 16 GB, tokens per second | new text | code edit | long prompt |
+> |---|---:|---:|---:|
+> | Qwen4-35B-A3B Q4_K_M with MTP | 73 | 150 | 1753 |
+> | Muse Glimmer 1.5 30B Q5_K_M with DFlash-2 | 53 | 113 | 496 |
+>
+> **[Build, start commands, all measurements and troubleshooting](docs/gfx906.md)**. The rest of this page is the
+> unchanged upstream README, its download links and packages do not contain these changes.
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
