@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -152,9 +153,38 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_
 
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(ggml_backend_dev_t dev);
 
+static ggml_backend_buffer_type_t * ggml_backend_meta_device_get_extra_bufts(ggml_backend_dev_t dev);
+
+static bool ggml_backend_meta_buft_is_repack(ggml_backend_buffer_type_t buft);
+
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     if (ggml_flash_attn_ext_has_bias(op)) {
         return false;
+    }
+
+    // Repacked weights: only dense weights, only as src0 of a MUL_MAT. Whether the slice of a device is really stored
+    // repacked is decided by its shape in the buffer of that device, other slices keep the canonical layout there.
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        const ggml_tensor * w = op->src[i];
+        if (w == nullptr || w->buffer == nullptr || !ggml_backend_meta_buft_is_repack(ggml_backend_buffer_get_type(w->buffer))) {
+            continue;
+        }
+        if (i != 0 || op->op != GGML_OP_MUL_MAT || ggml_n_dims(w) != 2 || w->view_src != nullptr || !ggml_is_contiguous(w)) {
+            return false;
+        }
+        switch (w->type) {
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+                break;
+            default:
+                return false;
+        }
+        if (op->src[1] == nullptr || op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+            return false;
+        }
     }
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -180,6 +210,46 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
         }
     }
     return true;
+}
+
+// Registry of meta devices whose simple devices have extra buffer types (e.g. repacked weights). It only answers the
+// query for them.
+static const char * ggml_backend_meta_reg_get_name(ggml_backend_reg_t) {
+    return "Meta";
+}
+
+static size_t ggml_backend_meta_reg_get_device_count(ggml_backend_reg_t) {
+    return 0;
+}
+
+static ggml_backend_dev_t ggml_backend_meta_reg_get_device(ggml_backend_reg_t, size_t) {
+    return nullptr;
+}
+
+static void * ggml_backend_meta_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        return (void *) ggml_backend_meta_device_get_extra_bufts;
+    }
+    return nullptr;
+}
+
+static ggml_backend_reg ggml_backend_meta_reg = {
+    /* .api_version = */ GGML_BACKEND_API_VERSION,
+    /* .iface       = */ {
+        /* .get_name         = */ ggml_backend_meta_reg_get_name,
+        /* .get_device_count = */ ggml_backend_meta_reg_get_device_count,
+        /* .get_device       = */ ggml_backend_meta_reg_get_device,
+        /* .get_proc_address = */ ggml_backend_meta_reg_get_proc_address,
+    },
+    /* .context     = */ nullptr,
+};
+
+// NULL-terminated list of the extra buffer types of a simple device, or nullptr
+static ggml_backend_buffer_type_t * ggml_backend_meta_simple_dev_extra_bufts(ggml_backend_dev_t simple_dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(simple_dev);
+    auto fn = reg ? (ggml_backend_dev_get_extra_bufts_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    return fn ? fn(simple_dev) : nullptr;
 }
 
 static const ggml_backend_device_i ggml_backend_meta_device_iface = {
@@ -239,9 +309,15 @@ ggml_backend_dev_t ggml_backend_meta_device(
     }
     ctxs.push_back(std::make_unique<ggml_backend_meta_device_context>(ctx));
 
+    // without extra buffer types there is no registry
+    const bool extra_bufts = std::any_of(simple_devs.begin(), simple_devs.end(), [](ggml_backend_dev_t simple_dev) {
+        ggml_backend_buffer_type_t * bufts = ggml_backend_meta_simple_dev_extra_bufts(simple_dev);
+        return bufts != nullptr && *bufts != nullptr;
+    });
+
     struct ggml_backend_device meta_dev = {
         /*iface  =*/ ggml_backend_meta_device_iface,
-        /*reg    =*/ nullptr,
+        /*reg    =*/ extra_bufts ? &ggml_backend_meta_reg : nullptr,
         /*ctx    =*/ ctxs.back().get(),
     };
 
@@ -255,16 +331,18 @@ ggml_backend_dev_t ggml_backend_meta_device(
 
 struct ggml_backend_meta_buffer_type_context {
     std::vector<ggml_backend_buffer_type_t> simple_bufts;
+    bool repack = false; // the simple buffer types are extra ones for repacked weights
 
     std::string name;
 
     ggml_backend_meta_buffer_type_context(std::vector<ggml_backend_buffer_type_t> simple_bufts) : simple_bufts(std::move(simple_bufts)) {
+        // the parameter was moved from; the loader keeps buffer types apart by name
         name = "Meta(";
-        for (size_t i = 0; i < simple_bufts.size(); i++) {
+        for (size_t i = 0; i < this->simple_bufts.size(); i++) {
             if (i > 0) {
                 name += ",";
             }
-            name += ggml_backend_buft_name(simple_bufts[i]);
+            name += ggml_backend_buft_name(this->simple_bufts[i]);
         }
         name += ")";
     }
@@ -350,6 +428,44 @@ static const struct ggml_backend_buffer_type_i ggml_backend_meta_buffer_type_ifa
 
 bool ggml_backend_buft_is_meta(ggml_backend_buffer_type_t buft) {
     return buft != nullptr && buft->iface.get_name == ggml_backend_meta_buffer_type_iface.get_name;
+}
+
+static bool ggml_backend_meta_buft_is_repack(ggml_backend_buffer_type_t buft) {
+    return ggml_backend_buft_is_meta(buft) && ((const ggml_backend_meta_buffer_type_context *) buft->context)->repack;
+}
+
+static ggml_backend_buffer_type_t * ggml_backend_meta_device_get_extra_bufts(ggml_backend_dev_t dev) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+
+    static std::mutex mutex;
+    static std::map<ggml_backend_dev_t, std::vector<ggml_backend_buffer_type_t>> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    std::vector<ggml_backend_buffer_type_t> & result = cache[dev];
+    if (!result.empty()) {
+        return result.data();
+    }
+
+    // the first extra buffer type of every simple device, or none at all
+    std::vector<ggml_backend_buffer_type_t> simple_bufts;
+    const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+    for (size_t i = 0; i < n_devs; i++) {
+        ggml_backend_buffer_type_t * bufts = ggml_backend_meta_simple_dev_extra_bufts(ggml_backend_meta_dev_simple_dev(dev, i));
+        if (bufts != nullptr && *bufts != nullptr) {
+            simple_bufts.push_back(*bufts);
+        }
+    }
+    if (simple_bufts.size() == n_devs) {
+        auto * buft_ctx = new ggml_backend_meta_buffer_type_context(simple_bufts);
+        buft_ctx->repack = true;
+        result.push_back(new ggml_backend_buffer_type {
+            /*iface  =*/ ggml_backend_meta_buffer_type_iface,
+            /*device =*/ dev,
+            /*ctx    =*/ buft_ctx,
+        });
+    }
+    result.push_back(nullptr);
+    return result.data();
 }
 
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_backend_dev_t dev) {
