@@ -45,7 +45,9 @@ static std::vector<float> run(ggml_backend_t backend, ggml_backend_buffer_type_t
     if (g) { upload(g, wd.g); }
 
     ggml_tensor * xt  = id ? ggml_new_tensor_3d(cg, GGML_TYPE_F32, ne0, ep.x_cols, cols) : ggml_new_tensor_2d(cg, GGML_TYPE_F32, ne0, cols);
-    ggml_tensor * ids = id ? ggml_new_tensor_2d(cg, GGML_TYPE_I32, ep.n_used, cols) : nullptr;
+    // models pass a view of the first entries of a full sort, so the ids of two tokens are n_expert apart
+    ggml_tensor * ids_full = id ? ggml_new_tensor_2d(cg, GGML_TYPE_I32, ep.n_expert, cols) : nullptr;
+    ggml_tensor * ids      = id ? ggml_view_2d(cg, ids_full, ep.n_used, cols, ids_full->nb[1], 0) : nullptr;
     auto mul = [&](ggml_tensor * weight) { return id ? ggml_mul_mat_id(cg, weight, xt, ids) : ggml_mul_mat(cg, weight, xt); };
     ggml_tensor * out = mul(wv);
     ok = ggml_backend_supports_op(backend, out);
@@ -56,7 +58,13 @@ static std::vector<float> run(ggml_backend_t backend, ggml_backend_buffer_type_t
     if (ok) {
         ggml_backend_buffer_t bg = ggml_backend_alloc_ctx_tensors(cg, backend);
         ggml_backend_tensor_set(xt, x.data(), 0, ggml_nbytes(xt));
-        if (id) { ggml_backend_tensor_set(ids, ep.ids.data(), 0, ggml_nbytes(ids)); }
+        if (id) {
+            std::vector<int32_t> full(ggml_nelements(ids_full), (int32_t) ep.n_expert - 1); // the unused expert in the gaps
+            for (int64_t t = 0; t < cols; t++) {
+                std::copy_n(ep.ids.begin() + t*ep.n_used, ep.n_used, full.begin() + t*ep.n_expert);
+            }
+            ggml_backend_tensor_set(ids_full, full.data(), 0, ggml_nbytes(ids_full));
+        }
         ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
         ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
         // replays (HIP graphs, counters of the split mat-vecs) must give the same result
@@ -205,7 +213,7 @@ int main(int argc, char ** argv) {
                     }
                 }
                 for (auto & v : x) { v = nd(rng); }
-                for (int64_t c : { (int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 8, (int64_t) 9, (int64_t) 64, max_tokens }) {
+                for (int64_t c : { (int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 8, (int64_t) 9, (int64_t) 48, (int64_t) 49, (int64_t) 64, max_tokens }) {
                     expert_params ep;
                     ep.n_expert = n_expert;
                     ep.n_used   = n_used;

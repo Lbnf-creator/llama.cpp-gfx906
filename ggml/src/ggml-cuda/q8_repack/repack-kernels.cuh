@@ -92,7 +92,8 @@ static __global__ void mul_mat_vec_q8_0_repacked(
         const uint32_t nchannels_y, const size_t expert_stride,
         const uint32_t xs_id, const uint32_t dst_s1,
         const uint8_t * __restrict__ wbase_gate, const float * __restrict__ x_bias,
-        const float * __restrict__ gate_bias, const ggml_glu_op glu_op) {
+        const float * __restrict__ gate_bias, const ggml_glu_op glu_op,
+        const uint32_t n_used = UINT32_MAX, const uint32_t ids_stride = 0) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     constexpr int NWARPS = (NWAVES * 64) / LANES;
     constexpr int WPR = NWARPS / ROWS;
@@ -107,8 +108,11 @@ static __global__ void mul_mat_vec_q8_0_repacked(
 
     [[maybe_unused]] uint32_t expert = 0;
     if constexpr (HAS_IDS) {
-        const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        // assignment = token * n_used + slot, a single token leaves n_used at its default
+        const uint32_t a    = blockIdx.y;
+        const uint32_t tok  = a / n_used;
+        const uint32_t slot = a % n_used;
+        const uint32_t e    = (uint32_t) ids_src1[(size_t) tok * ids_stride + slot];
         expert = e;
         wbase += e * expert_stride;
         if constexpr (HAS_FUSION) {
@@ -118,11 +122,11 @@ static __global__ void mul_mat_vec_q8_0_repacked(
                 wbase_gate += e * expert_stride;
             }
         }
-        xq    += (size_t)(a % nchannels_y) * xs_id;
+        xq    += ((size_t) tok * nchannels_y + slot % nchannels_y) * xs_id;
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, nchannels_y, expert_stride, xs_id, dst_s1);
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, nchannels_y, expert_stride, xs_id, dst_s1, n_used, ids_stride);
     }
     const uint32_t n_blocks = ne0 >> 5;
     const uint32_t qs_str   = repack_qs_stride(ne0);
@@ -407,7 +411,8 @@ static __global__ void __launch_bounds__(NWAVES * 64) mul_mat_vec_rp(
         const uint8_t * __restrict__ wbase_gate = nullptr,
         const float * __restrict__ x_bias = nullptr,
         const float * __restrict__ gate_bias = nullptr,
-        const ggml_glu_op glu_op = GGML_GLU_OP_REGLU) {
+        const ggml_glu_op glu_op = GGML_GLU_OP_REGLU,
+        const uint32_t n_used = UINT32_MAX, const uint32_t ids_stride = 0) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     constexpr int NWARPS = (NWAVES * 64) / LANES;
     constexpr int WPR    = NWARPS / ROWS;
@@ -420,8 +425,11 @@ static __global__ void __launch_bounds__(NWAVES * 64) mul_mat_vec_rp(
 
     [[maybe_unused]] uint32_t expert = 0;
     if constexpr (HAS_IDS) {
-        const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        // assignment = token * n_used + slot, a single token leaves n_used at its default
+        const uint32_t a    = blockIdx.y;
+        const uint32_t tok  = a / n_used;
+        const uint32_t slot = a % n_used;
+        const uint32_t e    = (uint32_t) ids_src1[(size_t) tok * ids_stride + slot];
         expert = e;
         wbase += e * expert_stride;
         if constexpr (HAS_FUSION) {
@@ -429,10 +437,10 @@ static __global__ void __launch_bounds__(NWAVES * 64) mul_mat_vec_rp(
                 wbase_gate += e * expert_stride;
             }
         }
-        xq    += (size_t)(a % nchannels_y) * xs_id;
+        xq    += ((size_t) tok * nchannels_y + slot % nchannels_y) * xs_id;
         y     += (size_t) a * dst_s1;
     } else {
-        GGML_UNUSED_VARS(ids_src1, nchannels_y, expert_stride, xs_id, dst_s1);
+        GGML_UNUSED_VARS(ids_src1, nchannels_y, expert_stride, xs_id, dst_s1, n_used, ids_stride);
     }
     const uint32_t n_sub = ne0 >> 5;
     const typename rp_traits<WT>::geom wg(ne0, ne1);

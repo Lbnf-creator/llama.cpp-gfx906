@@ -20,6 +20,8 @@ struct repack_id_args {
     size_t          expert_stride;
     uint32_t        x_stride;   // q8_1 blocks per row of src1
     uint32_t        dst_s1;
+    uint32_t        n_used;     // used experts per token
+    uint32_t        ids_stride; // elements between the ids of two tokens, ids is usually a view of a full sort
     int64_t         n_tokens;
     int64_t         n_assign;   // tokens * used experts
 };
@@ -48,9 +50,20 @@ static repack_id_args repack_id_prepare(const ggml_tensor * src0, const ggml_ten
     a.expert_stride = repack_gcn_nbytes(src0->type, src0->ne[0], src0->ne[1]);
     a.x_stride      = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) / QK8_1;
     a.dst_s1        = dst->nb[1] / sizeof(float);
+    a.n_used        = ids->ne[0];
+    a.ids_stride    = ids->nb[1] / sizeof(int32_t);
     a.n_tokens      = ids->ne[1];
     a.n_assign      = ids->ne[0] * ids->ne[1];
     return a;
+}
+
+// Up to this many tokens every assignment gets its own mat-vec, a GEMM tile per active expert would be nearly empty.
+static int64_t repack_id_mmv_max_tokens() {
+    static const int64_t n = [] {
+        const char * env = getenv("GGML_CUDA_REPACK_MOE_MMV_MAX");
+        return env ? (int64_t) atoi(env) : (int64_t) MMQ_RP_Q8_MOE_MMV_MAX_TOKENS;
+    }();
+    return n;
 }
 
 // the assignments (token, used expert) sorted by expert
@@ -102,36 +115,24 @@ static void repack_id_mul_mat(ggml_backend_cuda_context & ctx, const repack_id_a
     cudaStream_t  stream = ctx.stream();
     const int64_t ne10_padded = (int64_t) a.x_stride * QK8_1;
 
-    if (a.n_tokens == 1) {
+    if (a.n_tokens <= repack_id_mmv_max_tokens()) {
         ggml_cuda_pool_alloc<block_q8_1> own;
         const block_q8_1 * xq = repack_quantize_src1_q8_1(ctx, src1, ne10_padded, own, stream);
         const dim3 grid((a.ne01 + 63) / 64, a.n_assign, 1);
         if constexpr (WT == GGML_TYPE_Q8_0) {
             mul_mat_vec_q8_0_repacked<64, 16, true, 16><<<grid, 1024, 0, stream>>>(
                 a.w, xq, a.dst, a.ne00, a.ne01, (const int32_t *) ids->data, nullptr, nullptr, a.n_expert, a.nchannels_y,
-                a.expert_stride, a.x_stride, a.dst_s1, nullptr, nullptr, nullptr, GGML_GLU_OP_REGLU);
+                a.expert_stride, a.x_stride, a.dst_s1, nullptr, nullptr, nullptr, GGML_GLU_OP_REGLU, a.n_used, a.ids_stride);
         } else {
             mul_mat_vec_rp<WT, 64, 16, true, 16><<<grid, 1024, 0, stream>>>(
                 a.w, xq, a.dst, a.ne00, a.ne01, (const int32_t *) ids->data, a.nchannels_y,
-                a.expert_stride, a.x_stride, a.dst_s1, nullptr, nullptr, nullptr, GGML_GLU_OP_REGLU);
+                a.expert_stride, a.x_stride, a.dst_s1, nullptr, nullptr, nullptr, GGML_GLU_OP_REGLU, a.n_used, a.ids_stride);
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
 
     const repack_id_routing r(ctx, a, src1, ids);
-
-    if (a.n_tokens <= MMQ_RP_Q8_MOE_MMV_MAX_TOKENS) {
-        // one mat-vec per assignment, a GEMM tile per active expert would be nearly empty
-        ggml_cuda_pool_alloc<block_q8_1> own;
-        const block_q8_1 * xq = repack_quantize_src1_q8_1(ctx, src1, ne10_padded, own, stream);
-        const dim3 grid((a.ne01 + 3) / 4, a.n_assign, 1);
-        mul_mat_vec_repacked_id1<4, 2, 2, WT><<<grid, 128, 0, stream>>>(
-            a.w, xq, a.dst, a.ne00, a.ne01, r.ids_src1.ptr, r.ids_dst.ptr, r.expert_bounds.ptr, a.n_expert,
-            a.expert_stride, a.x_stride, a.dst_s1);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
 
     const int64_t s11 = src1->nb[1] / sizeof(float);
     ggml_cuda_pool_alloc<block_q8_1_mmq_h> xq(ctx.pool(), a.n_cols * (ne10_padded / (4 * QK8_1)));
@@ -163,30 +164,22 @@ static void repack_id_glu(ggml_backend_cuda_context & ctx, const repack_id_args 
     ggml_cuda_pool_alloc<block_q8_1> own;
     const block_q8_1 * xq = repack_quantize_src1_q8_1(ctx, src1, (int64_t) a.x_stride * QK8_1, own, stream);
 
-    if (a.n_tokens > 1) {
-        const repack_id_routing r(ctx, a, src1, ids);
-        const dim3 grid((a.ne01 + 3) / 4, a.n_assign, 1);
-        mul_mat_vec_repacked_id1_fused<4, 4, 1, WT><<<grid, 256, 0, stream>>>(
-            a.w, xq, a.dst, a.ne00, a.ne01, r.ids_src1.ptr, r.ids_dst.ptr, r.expert_bounds.ptr, a.n_expert,
-            a.expert_stride, a.x_stride, a.dst_s1, w_gate, nullptr, nullptr, glu_op);
+    const dim3 grid((a.ne01 + 7) / 8, a.n_assign, 1);
+    if constexpr (WT == GGML_TYPE_Q8_0) {
+        mul_mat_vec_q8_0_repacked<8, 4, true, 32, true><<<grid, 256, 0, stream>>>(
+            a.w, xq, a.dst, a.ne00, a.ne01, (const int32_t *) ids->data, nullptr, nullptr, a.n_expert, a.nchannels_y,
+            a.expert_stride, a.x_stride, a.dst_s1, w_gate, nullptr, nullptr, glu_op, a.n_used, a.ids_stride);
     } else {
-        const dim3 grid((a.ne01 + 7) / 8, a.n_assign, 1);
-        if constexpr (WT == GGML_TYPE_Q8_0) {
-            mul_mat_vec_q8_0_repacked<8, 4, true, 32, true><<<grid, 256, 0, stream>>>(
-                a.w, xq, a.dst, a.ne00, a.ne01, (const int32_t *) ids->data, nullptr, nullptr, a.n_expert, a.nchannels_y,
-                a.expert_stride, a.x_stride, a.dst_s1, w_gate, nullptr, nullptr, glu_op);
-        } else {
-            mul_mat_vec_rp<WT, 8, 4, true, 32, true><<<grid, 256, 0, stream>>>(
-                a.w, xq, a.dst, a.ne00, a.ne01, (const int32_t *) ids->data, a.nchannels_y,
-                a.expert_stride, a.x_stride, a.dst_s1, w_gate, nullptr, nullptr, glu_op);
-        }
+        mul_mat_vec_rp<WT, 8, 4, true, 32, true><<<grid, 256, 0, stream>>>(
+            a.w, xq, a.dst, a.ne00, a.ne01, (const int32_t *) ids->data, a.nchannels_y,
+            a.expert_stride, a.x_stride, a.dst_s1, w_gate, nullptr, nullptr, glu_op, a.n_used, a.ids_stride);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
 bool ggml_cuda_repack_try_fuse_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu) {
-    if (ids->ne[1] > MMQ_RP_Q8_MOE_MMV_MAX_TOKENS || up->type != gate->type || !ggml_are_same_shape(up, gate) ||
+    if (ids->ne[1] > repack_id_mmv_max_tokens() || up->type != gate->type || !ggml_are_same_shape(up, gate) ||
             !ggml_cuda_repack_mul_mat_should_fire(up) || !ggml_cuda_repack_mul_mat_should_fire(gate)) {
         return false;
     }

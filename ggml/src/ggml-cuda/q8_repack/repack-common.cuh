@@ -25,7 +25,9 @@
 // MoE narrow batch: at or below this many tokens, run one mat-vec per
 // assignment instead of the tiled GEMM. Expert token counts are per expert, so
 // at these widths nearly every active expert holds a single assignment.
-#define MMQ_RP_Q8_MOE_MMV_MAX_TOKENS 8
+// Measured on Qwen4-35B-A3B Q4_K_M, 2x MI50 -sm layer: 110 ms against 117 ms
+// for 48 tokens, 143 ms against 138 ms for 64.
+#define MMQ_RP_Q8_MOE_MMV_MAX_TOKENS 48
 
 // qs plane row stride in BYTES: ne0 (one byte per quant), bumped by 16 whenever
 // it lands on a multiple of 128 so row starts do not alias HBM channels. 16
