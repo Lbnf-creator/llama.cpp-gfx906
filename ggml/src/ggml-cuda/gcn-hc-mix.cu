@@ -70,7 +70,7 @@ static __global__ void gcn_hc_down(
         }
     }
 
-    __shared__ float s_red[NC][HC_DOWN_T/HC_TILE];
+    __shared__ float s_red[NC][HC_DOWN_T/WARP_SIZE]; // block_reduce works in groups of WARP_SIZE
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         const float sum = block_reduce<block_reduce_method::SUM, HC_DOWN_T>(acc[c], s_red[c]);
@@ -257,7 +257,8 @@ int ggml_cuda_try_fuse_gcn_hc_mix(ggml_backend_cuda_context & ctx, ggml_cgraph *
     const ggml_tensor * xn     = down->src[1];
     const ggml_tensor * x      = pre->src[0];
 
-    if (scaled->src[0] != down || lo->view_src != scaled || lo->view_offs != 0 || silu->src[0] != lo ||
+    if (ggml_get_src_scale(down, 0) || ggml_get_src_scale(down, 1) || ggml_get_src_scale(up, 0) || ggml_get_src_scale(up, 1) ||
+            scaled->src[0] != down || lo->view_src != scaled || lo->view_offs != 0 || silu->src[0] != lo ||
             ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || up->src[1] != silu || gate->src[0] != up || pre->src[1] != gate ||
             ggml_get_op_params_i32(pre, 1) == 0 || ggml_get_op_params_f32(scaled, 1) != 0.0f) {
         return 0;
@@ -387,7 +388,7 @@ static __global__ void gcn_shexp_down_post(
             const float4 b = ((const float4 *) (y + c*stride_y))[k];
             sum += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
         }
-        sum = warp_reduce_sum(sum);
+        sum = warp_reduce_sum<HC_TILE>(sum);
         if (lane == 0) {
             s_gate[wave][c] = sum;
         }
@@ -492,7 +493,8 @@ static bool gcn_shexp_find(ggml_cgraph * cgraph, const int i, gcn_shexp_match & 
     const ggml_tensor * scale = cgraph->nodes[idxs[6]];
     ggml_tensor *       dst   = cgraph->nodes[idxs[7]];
 
-    if (sig->src[0] != gate || mul->src[0] != down || mul->src[1] != sig || add->src[1] != mul || scale->src[0] != psig ||
+    if (ggml_get_src_scale(down, 0) || ggml_get_src_scale(down, 1) || ggml_get_src_scale(gate, 0) || ggml_get_src_scale(gate, 1) ||
+            sig->src[0] != gate || mul->src[0] != down || mul->src[1] != sig || add->src[1] != mul || scale->src[0] != psig ||
             dst->src[0] != add || dst->src[2] != scale || dst->src[3] != nullptr ||
             ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(psig) != GGML_UNARY_OP_SIGMOID ||
             ggml_get_op_params_f32(scale, 1) != 0.0f) {
