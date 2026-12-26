@@ -17,7 +17,7 @@ Two Instinct MI50 16 GB, ROCm 7.1.0, tokens per second:
 | Muse Glimmer 1.5 30B Q5_K_M | no draft, `-sm layer` | 31 | 31 | 638 |
 | | **DFlash-2, adaptive draft length, `-sm tensor`** | **53** | **113** | **496** |
 
-"code edit" repeats a given file with small changes, "new text" is the average of four answers.
+"code edit" repeats a given file with small changes, "new text" is the average of four to six answers.
 
 Compared with upstream of the same day, without a draft:
 
