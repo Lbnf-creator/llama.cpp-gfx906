@@ -24,6 +24,14 @@ bool ggml_cuda_gcn_hc_mix_enabled() {
 
 #if defined(GGML_USE_HIP)
 
+static bool gcn_shexp_enabled(const int device) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_GCN_SHEXP");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled && ggml_cuda_gcn_hc_mix_enabled() && GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[device].cc);
+}
+
 static constexpr int HC_TILE   = 64;  // rows of a weight tile
 static constexpr int HC_LO     = 256; // rank of the mix
 static constexpr int HC_LO_B   = HC_LO / QK8_1;
@@ -82,7 +90,8 @@ template <int NC>
 __launch_bounds__(HC_TILE*HC_N*HC_SPLIT, 1)
 static __global__ void gcn_hc_up_mix(
         const char * __restrict__ w, const float * __restrict__ lo, const float * __restrict__ x, float * __restrict__ dst,
-        const int n_embd, const int stride_lo, const int stride_x, const int stride_dst, const float scale) {
+        block_q8_1 * __restrict__ dst_q8, const int n_embd, const int stride_lo, const int stride_x, const int stride_dst,
+        const float scale) {
 #if defined(GCN)
     constexpr size_t blk_bytes = HC_TILE * sizeof(block_q8_0);
 
@@ -166,10 +175,22 @@ static __global__ void gcn_hc_up_mix(
             }
             sum += x[c*stride_x + h*n_embd + i0] * (1.0f / (1.0f + expf(-g)));
         }
-        dst[c*stride_dst + i0] = scale * sum;
+        const float res = scale * sum;
+        dst[c*stride_dst + i0] = res;
+        if (dst_q8 != nullptr) {
+            // the same rows as quantize_q8_1
+            const float  d = warp_reduce_max<QK8_1>(fabsf(res)) / 127.0f;
+            const int8_t q = d == 0.0f ? 0 : (int8_t) roundf(res / d);
+            const int  isum = warp_reduce_sum<QK8_1>((int) q);
+            block_q8_1 & b = dst_q8[(c*n_embd + i0) / QK8_1];
+            b.qs[i0 % QK8_1] = q;
+            if (i0 % QK8_1 == 0) {
+                b.ds = make_half2(d, d * isum);
+            }
+        }
     }
 #else
-    GGML_UNUSED_VARS(w, lo, x, dst, n_embd, stride_lo, stride_x, stride_dst, scale);
+    GGML_UNUSED_VARS(w, lo, x, dst, dst_q8, n_embd, stride_lo, stride_x, stride_dst, scale);
     NO_DEVICE_CODE;
 #endif // defined(GCN)
 }
@@ -272,6 +293,16 @@ int ggml_cuda_try_fuse_gcn_hc_mix(ggml_backend_cuda_context & ctx, ggml_cgraph *
         return 0;
     }
 
+    ggml_tensor * scratch = nullptr;
+    if (gcn_shexp_enabled(ctx.device) && ctx.curr_stream_no == 0) {
+        scratch = ggml_cuda_convert_scratch(pre);
+        if (scratch != nullptr && (n_embd % MATRIX_ROW_PADDING != 0 ||
+                nt * (n_embd/QK8_1) * (int64_t) sizeof(block_q8_1) > (int64_t) ggml_nbytes(scratch) ||
+                ggml_cuda_tensors_overlap(scratch, scaled) || ggml_cuda_tensors_overlap(scratch, x) || ggml_cuda_tensors_overlap(scratch, pre))) {
+            scratch = nullptr;
+        }
+    }
+
     cudaStream_t cs = ctx.stream();
     hc_switch_nc((int) nt, [&](auto nc) {
         constexpr int NC = decltype(nc)::value;
@@ -281,10 +312,260 @@ int ggml_cuda_try_fuse_gcn_hc_mix(ggml_backend_cuda_context & ctx, ggml_cgraph *
         CUDA_CHECK(cudaGetLastError());
         gcn_hc_up_mix<NC><<<dim3(n_embd/HC_TILE, 1, 1), dim3(HC_TILE, HC_N*HC_SPLIT, 1), 0, cs>>>(
             (const char *) w_up->data, (const float *) scaled->data, (const float *) x->data, (float *) pre->data,
-            (int) n_embd, stride_lo, (int) (x->nb[2]/sizeof(float)), (int) (pre->nb[1]/sizeof(float)), ggml_get_op_params_f32(pre, 0));
+            scratch ? (block_q8_1 *) scratch->data : nullptr, (int) n_embd, stride_lo, (int) (x->nb[2]/sizeof(float)), (int) (pre->nb[1]/sizeof(float)), ggml_get_op_params_f32(pre, 0));
         CUDA_CHECK(cudaGetLastError());
     });
+    if (scratch != nullptr) {
+        ctx.convert_scratch_set(scratch, nt, GGML_TYPE_Q8_1);
+    }
     return idxs[n_ops - 1] - i;
+}
+
+bool ggml_cuda_gcn_hc_pre_converts(const int device, const ggml_tensor * pre) {
+    return gcn_shexp_enabled(device) && pre->op == GGML_OP_DSV4_HC_PRE && pre->type == GGML_TYPE_F32 &&
+        ggml_get_op_params_i32(pre, 1) != 0 && pre->ne[0] % MATRIX_ROW_PADDING == 0;
+}
+
+static constexpr int SE_WAVES = 8;
+static constexpr int SE_FF    = 512; // columns of the down projection
+static constexpr int SE_FF_B  = SE_FF / QK8_1;
+
+// cur[i] = experts[i] + sigmoid(dot(gate, y)) * dot(w[i], ff), dst[h][i] = residual[h][i] + cur[i] * post_scale*sigmoid(post[h])
+// A block computes 64 rows of all streams.
+template <int NC>
+__launch_bounds__(HC_TILE*SE_WAVES, 1)
+static __global__ void gcn_shexp_down_post(
+        const char * __restrict__ w, const float * __restrict__ ff, const float * __restrict__ gate, const float * __restrict__ y,
+        const float * __restrict__ experts, const float * __restrict__ post, const float * __restrict__ residual, float * __restrict__ dst,
+        const int n_embd, const int stride_ff, const int stride_y, const int stride_experts, const int stride_post, const float post_scale) {
+#if defined(GCN)
+    constexpr size_t blk_bytes = HC_TILE * sizeof(block_q8_0);
+    constexpr int    KW        = SE_FF_B / SE_WAVES;
+
+    const int lane = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.y);
+    const int i0   = blockIdx.x * HC_TILE + lane;
+
+    __shared__ int   s_q[NC][SE_FF/4];
+    __shared__ float s_d[NC][SE_FF_B];
+    __shared__ float s_sum[SE_WAVES][NC][HC_TILE];
+    __shared__ float s_gate[SE_WAVES][NC];
+
+    // quantize ff like quantize_q8_1, 8 values per lane, one wave per token
+    if (wave < NC) {
+        const float * f  = ff + wave*stride_ff;
+        const float4  v0 = ((const float4 *) f)[2*lane + 0];
+        const float4  v1 = ((const float4 *) f)[2*lane + 1];
+        const float   v[8] = { v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w };
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            amax = fmaxf(amax, fabsf(v[k]));
+        }
+        amax = warp_reduce_max<4>(amax);
+        const float d = amax / 127.0f;
+        uint32_t q[2] = { 0, 0 };
+        if (amax != 0.0f) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                q[k/4] |= (uint32_t) (uint8_t) (int8_t) roundf(v[k] / d) << (8*(k % 4));
+            }
+        }
+        s_q[wave][2*lane + 0] = (int) q[0];
+        s_q[wave][2*lane + 1] = (int) q[1];
+        if (lane % 4 == 0) {
+            s_d[wave][lane/4] = d;
+        }
+    }
+
+    // the gate of the shared expert, one value per token
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float sum = 0.0f;
+        for (int k = wave*HC_TILE + lane; k < n_embd/4; k += SE_WAVES*HC_TILE) {
+            const float4 a = ((const float4 *) gate)[k];
+            const float4 b = ((const float4 *) (y + c*stride_y))[k];
+            sum += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) {
+            s_gate[wave][c] = sum;
+        }
+    }
+
+    uint4 wl[KW];
+    uint4 wh[KW];
+    float wd[KW];
+#pragma unroll
+    for (int k = 0; k < KW; ++k) {
+        const char * b = w + ((size_t) blockIdx.x * SE_FF_B + wave*KW + k) * blk_bytes;
+        wl[k] = ((const uint4 *)    b)[lane];
+        wh[k] = ((const uint4 *)    (b + 1024))[lane];
+        wd[k] = __half2float(__ushort_as_half(((const uint16_t *) (b + 2048))[lane]));
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KW; ++k) {
+            const int   kb = wave*KW + k;
+            const int * yq = &s_q[c][kb*8];
+            int sumi = 0;
+            sumi = ggml_cuda_dp4a((int) wl[k].x, yq[0], sumi);
+            sumi = ggml_cuda_dp4a((int) wl[k].y, yq[1], sumi);
+            sumi = ggml_cuda_dp4a((int) wl[k].z, yq[2], sumi);
+            sumi = ggml_cuda_dp4a((int) wl[k].w, yq[3], sumi);
+            sumi = ggml_cuda_dp4a((int) wh[k].x, yq[4], sumi);
+            sumi = ggml_cuda_dp4a((int) wh[k].y, yq[5], sumi);
+            sumi = ggml_cuda_dp4a((int) wh[k].z, yq[6], sumi);
+            sumi = ggml_cuda_dp4a((int) wh[k].w, yq[7], sumi);
+            acc = fmaf(wd[k] * s_d[c][kb], (float) sumi, acc);
+        }
+        s_sum[wave][c][lane] = acc;
+    }
+    __syncthreads();
+
+    if (wave < NC) {
+        const int c = wave;
+        float shared = 0.0f;
+        float g      = 0.0f;
+#pragma unroll
+        for (int k = 0; k < SE_WAVES; ++k) {
+            shared += s_sum[k][c][lane];
+            g      += s_gate[k][c];
+        }
+        const float cur = experts[c*stride_experts + i0] + shared * (1.0f / (1.0f + expf(-g)));
+#pragma unroll
+        for (int h = 0; h < HC_N; ++h) {
+            const float  p = post_scale * (1.0f / (1.0f + expf(-post[c*stride_post + h])));
+            const size_t o = (size_t) (c*HC_N + h)*n_embd + i0;
+            dst[o] = cur * p + residual[o];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, ff, gate, y, experts, post, residual, dst, n_embd, stride_ff, stride_y, stride_experts, stride_post, post_scale);
+    NO_DEVICE_CODE;
+#endif // defined(GCN)
+}
+
+struct gcn_shexp_match {
+    const ggml_tensor * down;
+    const ggml_tensor * gate;
+    const ggml_tensor * experts;
+    const ggml_tensor * post;
+    const ggml_tensor * residual;
+    ggml_tensor *       dst;
+    float               post_scale;
+    int                 last;
+};
+
+// only shapes and types, so it gives the same result in graph_optimize and graph_compute
+static bool gcn_shexp_find(ggml_cgraph * cgraph, const int i, gcn_shexp_match & m) {
+    static constexpr int MAX_NODES = 14;
+
+    const ggml_op expected[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    constexpr int n_ops = sizeof(expected)/sizeof(expected[0]);
+    int idxs[n_ops];
+    int j = i;
+    for (int k = 0; k < n_ops; ++k, ++j) {
+        while (j < cgraph->n_nodes && j < i + MAX_NODES &&
+                (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE)) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || j >= i + MAX_NODES || cgraph->nodes[j]->op != expected[k]) {
+            return false;
+        }
+        idxs[k] = j;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_ops, expected, &idxs[n_ops - 1], 1)) {
+        return false;
+    }
+
+    const ggml_tensor * down  = cgraph->nodes[idxs[0]];
+    const ggml_tensor * gate  = cgraph->nodes[idxs[1]];
+    const ggml_tensor * sig   = cgraph->nodes[idxs[2]];
+    const ggml_tensor * mul   = cgraph->nodes[idxs[3]];
+    const ggml_tensor * add   = cgraph->nodes[idxs[4]];
+    const ggml_tensor * psig  = cgraph->nodes[idxs[5]];
+    const ggml_tensor * scale = cgraph->nodes[idxs[6]];
+    ggml_tensor *       dst   = cgraph->nodes[idxs[7]];
+
+    if (sig->src[0] != gate || mul->src[0] != down || mul->src[1] != sig || add->src[1] != mul || scale->src[0] != psig ||
+            dst->src[0] != add || dst->src[2] != scale || dst->src[3] != nullptr ||
+            ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(psig) != GGML_UNARY_OP_SIGMOID ||
+            ggml_get_op_params_f32(scale, 1) != 0.0f) {
+        return false;
+    }
+
+    m = { down, gate, add->src[0], psig->src[0], dst->src[1], dst, ggml_get_op_params_f32(scale, 0), idxs[7] };
+
+    const ggml_tensor * w      = down->src[0];
+    const ggml_tensor * ff     = down->src[1];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * y      = gate->src[1];
+    const int64_t n_embd = down->ne[0];
+    const int64_t nt     = down->ne[1];
+
+    for (const ggml_tensor * t : { ff, y, m.experts, m.post, m.residual, (const ggml_tensor *) dst, w_gate }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+    return w->type == GGML_TYPE_Q8_0 && w->view_src == nullptr && ggml_is_matrix(w) && w->ne[0] == SE_FF && w->ne[1] == n_embd &&
+        n_embd % HC_TILE == 0 && ggml_is_matrix(down) && ggml_is_matrix(ff) && ff->nb[1] % sizeof(float4) == 0 &&
+        ggml_nelements(w_gate) == n_embd && w_gate->ne[0] == n_embd && y->ne[0] == n_embd && y->ne[1] == nt && ggml_is_matrix(y) &&
+        y->nb[1] % sizeof(float4) == 0 && ggml_are_same_shape(m.experts, down) && ggml_are_same_shape(add, down) &&
+        m.post->ne[0] == HC_N && m.post->ne[1] == nt && ggml_is_matrix(m.post) &&
+        m.residual->ne[0] == n_embd && m.residual->ne[1] == HC_N && m.residual->ne[2] == nt && m.residual->ne[3] == 1 &&
+        ggml_is_contiguous(m.residual) && ggml_is_contiguous(dst) && ggml_are_same_shape(m.residual, dst);
+}
+
+void ggml_cuda_gcn_shexp_add_alloc_deps(const int device, ggml_cgraph * cgraph, const int i, ggml_backend_graph_optimize_params * params) {
+    gcn_shexp_match m;
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !gcn_shexp_enabled(device) || !gcn_shexp_find(cgraph, i, m)) {
+        return;
+    }
+    for (const ggml_tensor * t : { (const ggml_tensor *) m.down->src[1], (const ggml_tensor *) m.gate->src[1], m.experts, m.post }) {
+        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), m.dst);
+    }
+}
+
+int ggml_cuda_try_fuse_gcn_shexp(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    gcn_shexp_match m;
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i]->ne[1] > MMVQ_MAX_BATCH_SIZE ||
+            !gcn_shexp_enabled(ctx.device) || !gcn_shexp_find(cgraph, i, m)) {
+        return 0;
+    }
+    const ggml_tensor * w    = m.down->src[0];
+    const ggml_tensor * ff   = m.down->src[1];
+    const ggml_tensor * gate = m.gate->src[0];
+    const ggml_tensor * y    = m.gate->src[1];
+    if (!hc_in_repack_buffer(w) || !ggml_cuda_repack_tensor_tiled(w)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { ff, gate, y, m.experts, m.post, m.residual }) {
+        if (ggml_cuda_tensors_overlap(t, m.dst)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { ff, gate, y }) {
+        if ((uintptr_t) t->data % sizeof(float4) != 0) {
+            return 0;
+        }
+    }
+
+    cudaStream_t cs = ctx.stream();
+    hc_switch_nc((int) m.down->ne[1], [&](auto nc) {
+        gcn_shexp_down_post<decltype(nc)::value><<<dim3(w->ne[1]/HC_TILE, 1, 1), dim3(HC_TILE, SE_WAVES, 1), 0, cs>>>(
+            (const char *) w->data, (const float *) ff->data, (const float *) gate->data, (const float *) y->data,
+            (const float *) m.experts->data, (const float *) m.post->data, (const float *) m.residual->data, (float *) m.dst->data,
+            (int) w->ne[1], (int) (ff->nb[1]/sizeof(float)), (int) (y->nb[1]/sizeof(float)), (int) (m.experts->nb[1]/sizeof(float)),
+            (int) (m.post->nb[1]/sizeof(float)), m.post_scale);
+        CUDA_CHECK(cudaGetLastError());
+    });
+    return m.last - i;
 }
 
 #else
@@ -292,6 +573,20 @@ int ggml_cuda_try_fuse_gcn_hc_mix(ggml_backend_cuda_context & ctx, ggml_cgraph *
 int ggml_cuda_try_fuse_gcn_hc_mix(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
     GGML_UNUSED_VARS(ctx, cgraph, i);
     return 0;
+}
+
+int ggml_cuda_try_fuse_gcn_shexp(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    GGML_UNUSED_VARS(ctx, cgraph, i);
+    return 0;
+}
+
+void ggml_cuda_gcn_shexp_add_alloc_deps(const int device, ggml_cgraph * cgraph, const int i, ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED_VARS(device, cgraph, i, params);
+}
+
+bool ggml_cuda_gcn_hc_pre_converts(const int device, const ggml_tensor * pre) {
+    GGML_UNUSED_VARS(device, pre);
+    return false;
 }
 
 #endif // defined(GGML_USE_HIP)

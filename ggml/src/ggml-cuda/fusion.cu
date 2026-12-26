@@ -2238,6 +2238,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (int n = ggml_cuda_try_fuse_gcn_hc_mix(*cuda_ctx, cgraph, i)) {
             return n;
         }
+        if (int n = ggml_cuda_try_fuse_gcn_shexp(*cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
@@ -2868,6 +2871,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_gcn_shexp_add_alloc_deps(cuda_ctx->device, cgraph, i, params);
+    }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;
@@ -3059,7 +3065,7 @@ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
     return end;
 }
 
-void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_convert_add_scratch(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
@@ -3067,7 +3073,8 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
+        int norm; // the first node of the producer: the RMS_NORM, the MUL is norm + 1, or the DSV4_HC_PRE
+        int out;  // the node that is the producer
         int last; // the last node that may read the converted rows, -1 if none
         int64_t ne0; // the longest row of the readers
     };
@@ -3087,7 +3094,17 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1, ne0 };
+        producers[mul] = { i, i + 1, -1, ne0 };
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_DSV4_HC_PRE) {
+            continue;
+        }
+        node->extra = nullptr;
+        if (enabled && ggml_cuda_gcn_hc_pre_converts(cuda_ctx->device, node)) {
+            producers[node] = { i, i, -1, node->ne[0] };
+        }
     }
 
     if (producers.empty()) {
@@ -3105,7 +3122,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && ggml_cuda_convert_rows_match(it->first, src1)) {
+        if (it != producers.end() && j > it->second.out && ggml_cuda_convert_rows_match(it->first, src1)) {
             it->second.ne0  = std::max(it->second.ne0, src1->ne[0]);
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
         }
